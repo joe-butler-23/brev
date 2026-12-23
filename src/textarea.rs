@@ -1,0 +1,416 @@
+use std::ops::Range;
+
+use crate::wayland::{
+    KeyPress, WaylandEngine, XKB_KEY_BACKSPACE, XKB_KEY_DELETE, XKB_KEY_DOWN, XKB_KEY_END, XKB_KEY_HOME,
+    XKB_KEY_KP_ENTER, XKB_KEY_LEFT, XKB_KEY_PAGE_DOWN, XKB_KEY_PAGE_UP, XKB_KEY_RETURN, XKB_KEY_RIGHT, XKB_KEY_UP,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditEffect {
+    Unchanged,
+    CursorMoved,
+    TextChanged,
+}
+
+/// Lossless soft-wrap of `text` into visual lines of at most `cols` characters (`cols >= 1`).
+///
+/// Invariants:
+/// - Every returned `Range<usize>` lies on UTF-8 char boundaries and contains no `'\n'`.
+/// - Every visual line has `<= cols` chars.
+/// - Adjacent visual lines within a paragraph satisfy `lines[r].end == lines[r + 1].start`.
+/// - Adjacent visual lines across a `'\n'` satisfy `lines[r].end + 1 == lines[r + 1].start`.
+/// - `cursor_to_rc` and `rc_to_cursor` form an exact bijection over all char boundaries `0..=text.len()`.
+pub fn wrap_cols(text: &str, cols: usize) -> Vec<Range<usize>> {
+    let cols = cols.max(1);
+    let mut lines = Vec::new();
+    let mut para_start = 0usize;
+    let bytes = text.as_bytes();
+
+    loop {
+        let para_end = bytes[para_start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(text.len(), |rel| para_start + rel);
+
+        let mut line_start = para_start;
+        if line_start == para_end {
+            lines.push(line_start..para_end);
+        } else {
+            while line_start < para_end {
+                let mut count = 0usize;
+                let mut end_at_cols = line_start;
+                let mut last_break: Option<usize> = None;
+
+                for (rel, ch) in text[line_start..para_end].char_indices() {
+                    let next_pos = line_start + rel + ch.len_utf8();
+                    count += 1;
+                    if ch.is_whitespace() {
+                        last_break = Some(next_pos);
+                    }
+                    if count == cols {
+                        end_at_cols = next_pos;
+                        break;
+                    }
+                    end_at_cols = next_pos;
+                }
+
+                if end_at_cols == para_end {
+                    lines.push(line_start..para_end);
+                    break;
+                }
+                let cut = match last_break {
+                    Some(brk) if brk > line_start && brk <= end_at_cols => brk,
+                    _ => end_at_cols,
+                };
+                lines.push(line_start..cut);
+                line_start = cut;
+            }
+        }
+
+        if para_end == text.len() {
+            break;
+        }
+        para_start = para_end + 1;
+    }
+
+    lines
+}
+
+/// Exact canonical `(vis_row, vis_col)` for any UTF-8 byte offset `cursor` in `0..=text.len()`.
+pub fn cursor_to_rc(text: &str, lines: &[Range<usize>], cursor: usize) -> (usize, usize) {
+    let cur = cursor.min(text.len());
+    for (r, lr) in lines.iter().enumerate() {
+        if cur < lr.end {
+            let col = if cur <= lr.start { 0 } else { text[lr.start..cur].chars().count() };
+            return (r, col);
+        }
+        if cur == lr.end {
+            if let Some(next) = lines.get(r + 1)
+                && next.start == cur
+            {
+                return (r + 1, 0);
+            }
+            return (r, text[lr.start..cur].chars().count());
+        }
+    }
+    let last = lines.len().saturating_sub(1);
+    let lr = &lines[last];
+    (last, text[lr.start..lr.end].chars().count())
+}
+
+/// Exact inverse of `cursor_to_rc`: maps `(vis_row, vis_col)` to a valid UTF-8 byte offset.
+pub fn rc_to_cursor(text: &str, lines: &[Range<usize>], row: usize, col: usize) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    let r = row.min(lines.len() - 1);
+    let lr = &lines[r];
+    let slice = &text[lr.start..lr.end];
+    let mut byte_off = lr.start;
+    for (ci, ch) in slice.chars().enumerate() {
+        if ci == col {
+            return byte_off;
+        }
+        byte_off += ch.len_utf8();
+    }
+    // At end of a soft-wrapped line, clamp to the last char boundary strictly before the seam
+    // so `Up`/`Down` never accidentally jumps onto `(r + 1, 0)`.
+    if let Some(next) = lines.get(r + 1)
+        && next.start == lr.end
+        && col > 0
+        && lr.end > lr.start
+        && let Some((last_rel, _)) = slice.char_indices().next_back()
+    {
+        return lr.start + last_rel;
+    }
+    lr.end
+}
+
+#[derive(Default, Clone)]
+pub struct TextArea {
+    pub text: String,
+    pub cursor: usize,
+    pub sel_anchor: Option<usize>,
+    pub scroll_row: usize,
+    pub preferred_col: Option<usize>,
+}
+
+impl TextArea {
+    pub fn set_text(&mut self, s: &str) {
+        self.text.clear();
+        self.text.push_str(s);
+        self.cursor = self.text.len();
+        self.sel_anchor = None;
+        self.scroll_row = 0;
+        self.preferred_col = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.sel_anchor = None;
+        self.scroll_row = 0;
+        self.preferred_col = None;
+    }
+
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anc = self.sel_anchor?;
+        if anc == self.cursor {
+            return None;
+        }
+        Some(if anc < self.cursor { (anc, self.cursor) } else { (self.cursor, anc) })
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        if let Some((a, b)) = self.selection() {
+            self.text.replace_range(a..b, "");
+            self.cursor = a;
+            self.sel_anchor = None;
+            self.preferred_col = None;
+            return true;
+        }
+        self.sel_anchor = None;
+        false
+    }
+
+    fn update_anchor(&mut self, shift: bool) {
+        if shift {
+            if self.sel_anchor.is_none() {
+                self.sel_anchor = Some(self.cursor);
+            }
+        } else {
+            self.sel_anchor = None;
+        }
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        self.delete_selection();
+        let clean = if s.contains('\r') {
+            std::borrow::Cow::Owned(s.replace('\r', ""))
+        } else {
+            std::borrow::Cow::Borrowed(s)
+        };
+        self.text.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
+        self.preferred_col = None;
+    }
+
+    pub fn ensure_cursor_visible(&mut self, cols: usize, vis_rows: usize) {
+        let vis_rows = vis_rows.max(1);
+        let lines = wrap_cols(&self.text, cols);
+        let (row, _) = cursor_to_rc(&self.text, &lines, self.cursor);
+        if row < self.scroll_row {
+            self.scroll_row = row;
+        } else if row >= self.scroll_row + vis_rows {
+            self.scroll_row = row + 1 - vis_rows;
+        }
+        let max_scroll = lines.len().saturating_sub(vis_rows);
+        if self.scroll_row > max_scroll {
+            self.scroll_row = max_scroll;
+        }
+    }
+
+    pub fn handle_key(
+        &mut self,
+        kp: &KeyPress,
+        cols: usize,
+        vis_rows: usize,
+        wl: &mut WaylandEngine,
+    ) -> EditEffect {
+        let sym = kp.sym;
+        let shift = kp.shift();
+
+        if kp.ctrl() && (sym == b'a' as u32 || sym == b'A' as u32) {
+            self.sel_anchor = Some(0);
+            self.cursor = self.text.len();
+            self.preferred_col = None;
+            self.ensure_cursor_visible(cols, vis_rows);
+            return EditEffect::CursorMoved;
+        }
+        if kp.ctrl() && (sym == b'c' as u32 || sym == b'C' as u32) {
+            let slice = if let Some((a, b)) = self.selection() {
+                &self.text[a..b]
+            } else {
+                &self.text[..]
+            };
+            if !slice.is_empty() {
+                wl.set_clipboard(slice.as_bytes().to_vec());
+            }
+            return EditEffect::Unchanged;
+        }
+        if kp.ctrl() && (sym == b'x' as u32 || sym == b'X' as u32) {
+            if let Some((a, b)) = self.selection() {
+                wl.set_clipboard(self.text.as_bytes()[a..b].to_vec());
+                self.delete_selection();
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::TextChanged;
+            }
+            return EditEffect::Unchanged;
+        }
+        if kp.ctrl() && (sym == b'v' as u32 || sym == b'V' as u32) {
+            if let Some(clip) = wl.read_clipboard() {
+                let s = String::from_utf8_lossy(&clip);
+                self.insert_str(&s);
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::TextChanged;
+            }
+            return EditEffect::Unchanged;
+        }
+        if kp.ctrl() && sym == b'w' as u32 {
+            if self.delete_selection() {
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::TextChanged;
+            }
+            if self.cursor == 0 {
+                return EditEffect::Unchanged;
+            }
+            let trimmed = self.text[..self.cursor].trim_end();
+            let cut = trimmed
+                .rfind(|c: char| c.is_whitespace() || c == ':' || c == '/')
+                .map_or(0, |i| if trimmed.as_bytes()[i].is_ascii_whitespace() { i + 1 } else { i });
+            self.text.replace_range(cut..self.cursor, "");
+            self.cursor = cut;
+            self.preferred_col = None;
+            self.ensure_cursor_visible(cols, vis_rows);
+            return EditEffect::TextChanged;
+        }
+        if kp.ctrl() && sym == b'u' as u32 {
+            if self.delete_selection() {
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::TextChanged;
+            }
+            let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+            if line_start < self.cursor {
+                self.text.replace_range(line_start..self.cursor, "");
+                self.cursor = line_start;
+                self.preferred_col = None;
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::TextChanged;
+            }
+            return EditEffect::Unchanged;
+        }
+
+        if sym == XKB_KEY_LEFT {
+            if !shift && let Some((a, _)) = self.selection() {
+                self.cursor = a;
+                self.sel_anchor = None;
+                self.preferred_col = None;
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::CursorMoved;
+            }
+            self.update_anchor(shift);
+            if self.cursor > 0
+                && let Some((prev_i, _)) = self.text[..self.cursor].char_indices().next_back()
+            {
+                self.cursor = prev_i;
+                self.preferred_col = None;
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::CursorMoved;
+            }
+            return EditEffect::Unchanged;
+        }
+        if sym == XKB_KEY_RIGHT {
+            if !shift && let Some((_, b)) = self.selection() {
+                self.cursor = b;
+                self.sel_anchor = None;
+                self.preferred_col = None;
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::CursorMoved;
+            }
+            self.update_anchor(shift);
+            if self.cursor < self.text.len()
+                && let Some(ch) = self.text[self.cursor..].chars().next()
+            {
+                self.cursor += ch.len_utf8();
+                self.preferred_col = None;
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::CursorMoved;
+            }
+            return EditEffect::Unchanged;
+        }
+        if sym == XKB_KEY_UP || sym == XKB_KEY_DOWN || sym == XKB_KEY_PAGE_UP || sym == XKB_KEY_PAGE_DOWN {
+            self.update_anchor(shift);
+            let lines = wrap_cols(&self.text, cols);
+            let (cur_r, cur_c) = cursor_to_rc(&self.text, &lines, self.cursor);
+            let target_c = *self.preferred_col.get_or_insert(cur_c);
+            let step = if sym == XKB_KEY_PAGE_UP || sym == XKB_KEY_PAGE_DOWN {
+                vis_rows.max(1)
+            } else {
+                1
+            };
+            let next_r = if sym == XKB_KEY_UP || sym == XKB_KEY_PAGE_UP {
+                cur_r.saturating_sub(step)
+            } else {
+                (cur_r + step).min(lines.len().saturating_sub(1))
+            };
+            let next_cur = rc_to_cursor(&self.text, &lines, next_r, target_c);
+            if next_cur != self.cursor || next_r != cur_r {
+                self.cursor = next_cur;
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::CursorMoved;
+            }
+            return EditEffect::Unchanged;
+        }
+        if sym == XKB_KEY_HOME {
+            self.update_anchor(shift);
+            let lines = wrap_cols(&self.text, cols);
+            let (r, _) = cursor_to_rc(&self.text, &lines, self.cursor);
+            self.cursor = lines[r].start;
+            self.preferred_col = None;
+            self.ensure_cursor_visible(cols, vis_rows);
+            return EditEffect::CursorMoved;
+        }
+        if sym == XKB_KEY_END || (kp.ctrl() && sym == b'e' as u32) {
+            self.update_anchor(shift);
+            let lines = wrap_cols(&self.text, cols);
+            let (r, _) = cursor_to_rc(&self.text, &lines, self.cursor);
+            self.cursor = rc_to_cursor(&self.text, &lines, r, usize::MAX);
+            self.preferred_col = None;
+            self.ensure_cursor_visible(cols, vis_rows);
+            return EditEffect::CursorMoved;
+        }
+        if sym == XKB_KEY_BACKSPACE {
+            if self.delete_selection() {
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::TextChanged;
+            }
+            if self.cursor > 0
+                && let Some((prev_i, _)) = self.text[..self.cursor].char_indices().next_back()
+            {
+                self.text.replace_range(prev_i..self.cursor, "");
+                self.cursor = prev_i;
+                self.preferred_col = None;
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::TextChanged;
+            }
+            return EditEffect::Unchanged;
+        }
+        if sym == XKB_KEY_DELETE {
+            if self.delete_selection() {
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::TextChanged;
+            }
+            if self.cursor < self.text.len()
+                && let Some(ch) = self.text[self.cursor..].chars().next()
+            {
+                self.text.replace_range(self.cursor..self.cursor + ch.len_utf8(), "");
+                self.preferred_col = None;
+                self.ensure_cursor_visible(cols, vis_rows);
+                return EditEffect::TextChanged;
+            }
+            return EditEffect::Unchanged;
+        }
+        if !kp.ctrl() && !kp.alt() && !kp.logo() && (sym == XKB_KEY_RETURN || sym == XKB_KEY_KP_ENTER) {
+            self.insert_str("\n");
+            self.ensure_cursor_visible(cols, vis_rows);
+            return EditEffect::TextChanged;
+        }
+        let txt = kp.text();
+        if !kp.ctrl() && !kp.alt() && !kp.logo() && !txt.is_empty() && txt.chars().all(|c| !c.is_control()) {
+            self.insert_str(txt);
+            self.ensure_cursor_visible(cols, vis_rows);
+            return EditEffect::TextChanged;
+        }
+        EditEffect::Unchanged
+    }
+}
