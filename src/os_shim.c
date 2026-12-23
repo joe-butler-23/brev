@@ -555,14 +555,11 @@ static void set_ft_px(FT_Face face, uint32_t size_26_6) {
     g_ft.Request_Size(face, &req);
 }
 
-float br_ft_legacy_kern_f(void *f, uint32_t left_gid, uint32_t right_gid, uint32_t size_26_6) {
-    if (!f) return 0.0f;
-    FT_Face face = (FT_Face)f;
-    if (!FT_HAS_KERNING(face)) return 0.0f;
-    set_ft_px(face, size_26_6);
+int32_t br_ft_legacy_kern_u(void *f, uint32_t left_gid, uint32_t right_gid) {
+    if (!f) return 0;
     FT_Vector kv = {0, 0};
-    if (g_ft.Get_Kerning(face, (FT_UInt)left_gid, (FT_UInt)right_gid, FT_KERNING_UNFITTED, &kv) != 0) return 0.0f;
-    return (float)kv.x / 64.0f;
+    if (g_ft.Get_Kerning((FT_Face)f, (FT_UInt)left_gid, (FT_UInt)right_gid, FT_KERNING_UNSCALED, &kv) != 0) return 0;
+    return (int32_t)kv.x;
 }
 
 const uint8_t *br_ft_render_direct(

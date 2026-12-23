@@ -9,7 +9,6 @@ use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::Instant;
 
 use automaton::{CommitFire, RankedHit, RollingMatcher, rank_entries};
@@ -120,6 +119,13 @@ impl<'a> Canvas<'a> {
         let (fx1, fy1) = ((x + w) * self.scale, (y + h) * self.scale);
         let (x0, y0) = (fx0.floor() as i32, fy0.floor() as i32);
         let (x1, y1) = (fx1.ceil() as i32, fy1.ceil() as i32);
+        if r <= 0.0 && border.is_none() {
+            let (xs, xe) = (x0.max(0), x1.min(self.pw));
+            for py in y0.max(0)..y1.min(self.ph) {
+                self.blend_span(py, xs, xe, bgra);
+            }
+            return;
+        }
         let rs = r * self.scale;
         let (cx0, cy0) = (fx0 + rs, fy0 + rs);
         let (cx1, cy1) = (fx1 - rs, fy1 - rs);
@@ -192,17 +198,14 @@ impl<'a> Canvas<'a> {
         let mut pen_x = x * self.scale;
         let limit_x = (x + max_w) * self.scale;
         let ell_adv = fonts.get_cached('…', pxs, 0).0.adv;
-        let mut prev: Option<(u8, u16)> = None;
+        let mut prev: Option<char> = None;
 
         for (char_i, (byte_i, ch)) in text.char_indices().enumerate() {
             if ch == '\n' || ch == '\r' {
                 continue;
             }
-            let (fid, rf, cg) = fonts.resolve(ch);
-            if let Some((pfid, pg)) = prev
-                && pfid == fid
-            {
-                pen_x += rf.pair_kern_px(pg, cg, pxs);
+            if let Some(pch) = prev {
+                pen_x += fonts.pair_kern_px(pch, ch, pxs);
             }
             let xi = pen_x.floor() as i32;
             let sub_bin = ((pen_x - xi as f32) * 4.0) as u8;
@@ -217,7 +220,7 @@ impl<'a> Canvas<'a> {
             let col = if char_i < 64 && ((hi_mask >> char_i) & 1) != 0 { hi_rgb } else { rgb };
             self.blit_mask(xi + sl.xmin, base_y + sl.ymin, sl.w as usize, sl.h as usize, alpha, col);
             pen_x += sl.adv;
-            prev = Some((fid, sl.gid));
+            prev = Some(ch);
         }
         pen_x / self.scale - x
     }
@@ -353,6 +356,7 @@ enum Focus {
 
 #[derive(Default)]
 struct Draft {
+    loaded_idx: Option<usize>,
     editing_id: Option<String>,
     creating_new: bool,
     preserved_title: String,
@@ -476,6 +480,7 @@ impl Engine {
         if old_trigs != new_trigs {
             self.matcher = RollingMatcher::compile_catalog(&self.cat);
         }
+        self.draft.loaded_idx = None;
         self.refilter();
     }
 
@@ -486,11 +491,16 @@ impl Engine {
         }
         self.scroll = 0;
         if self.focus == Focus::Search && !self.draft.dirty {
-            self.sync_draft_from_selection();
+            self.sync_draft_from_selection(false);
         }
     }
 
-    fn sync_draft_from_selection(&mut self) {
+    fn sync_draft_from_selection(&mut self, force: bool) {
+        let want = self.hits.get(self.sel).map(|h| h.idx);
+        if !force && !self.draft.dirty && !self.draft.creating_new && want == self.draft.loaded_idx {
+            return;
+        }
+        self.draft.loaded_idx = want;
         self.draft.dirty = false;
         self.draft.creating_new = false;
         if let Some(hit) = self.hits.get(self.sel) {
@@ -600,7 +610,7 @@ impl Engine {
                         self.scroll = self.sel + 1 - VISIBLE_ROWS;
                     }
                 }
-                self.sync_draft_from_selection();
+                self.sync_draft_from_selection(true);
                 self.notice = format!("Saved {primary} ({})", self.source.name());
                 self.notice_is_err = false;
             }
@@ -636,6 +646,7 @@ impl Engine {
         self.sel = 0;
         self.scroll = 0;
         self.focus = Focus::Search;
+        self.draft.loaded_idx = None;
         self.draft.dirty = false;
         self.reveal_secret = false;
         self.notice.clear();
@@ -658,6 +669,7 @@ impl Engine {
         self.dirty_frame = false;
         self.reveal_secret = false;
         self.focus = Focus::Search;
+        self.draft.loaded_idx = None;
         self.draft.dirty = false;
         self.wl.close_overlay();
         self.matcher.reset();
@@ -689,34 +701,6 @@ impl Engine {
             self.dirty_frame = false;
             self.render_overlay();
         }
-    }
-
-    fn launch_external_editor(&mut self) {
-        let Some(target) = self.source.external_edit_target() else {
-            self.notice = "PTT backend: press Tab to edit inline, or run ptt search <id>".into();
-            self.notice_is_err = false;
-            self.dirty_frame = true;
-            return;
-        };
-        if let Some(p) = target.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        if !target.exists() {
-            let _ = fs::write(&target, "matches: []\n");
-        }
-        let ed = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| "nvim".into());
-        let _ = Command::new("sh")
-            .args([
-                "-c",
-                "(app2unit -s a -t service -- kitty -- $1 \"$2\" 2>/dev/null || kitty -- $1 \"$2\") >/dev/null 2>&1 &",
-                "brev-edit",
-                &ed,
-            ])
-            .arg(&target)
-            .status();
-        self.close_popup(PostCloseAction::None);
     }
 
     fn render_overlay(&mut self) {
@@ -907,10 +891,6 @@ impl Engine {
         self.notice_is_err = false;
         let sym = kp.sym;
 
-        if kp.alt() && (sym == b'e' as u32 || sym == b'E' as u32) {
-            self.launch_external_editor();
-            return;
-        }
         if kp.alt() && (sym == b'n' as u32 || sym == b'N' as u32) {
             self.start_new_prompt();
             self.dirty_frame = true;
@@ -999,7 +979,7 @@ impl Engine {
                         if self.sel >= self.scroll + VISIBLE_ROWS {
                             self.scroll = self.sel + 1 - VISIBLE_ROWS;
                         }
-                        self.sync_draft_from_selection();
+                        self.sync_draft_from_selection(false);
                         self.dirty_frame = true;
                     } else if had_notice {
                         self.dirty_frame = true;
@@ -1012,7 +992,7 @@ impl Engine {
                         if self.sel < self.scroll {
                             self.scroll = self.sel;
                         }
-                        self.sync_draft_from_selection();
+                        self.sync_draft_from_selection(false);
                         self.dirty_frame = true;
                     } else if had_notice {
                         self.dirty_frame = true;
@@ -1032,7 +1012,7 @@ impl Engine {
             Focus::Body | Focus::Triggers | Focus::Tags => {
                 if sym == XKB_KEY_ESCAPE {
                     self.focus = Focus::Search;
-                    self.sync_draft_from_selection();
+                    self.sync_draft_from_selection(true);
                     self.dirty_frame = true;
                     return;
                 }
@@ -1601,10 +1581,15 @@ fn main() {
 mod tests {
     use super::*;
     use crate::automaton::{FireAction, IDLE_RESET_MS, TriggerSpec, is_word_sep};
-    use crate::catalog::{delete_user_snippet, load_catalog, save_user_snippet};
     use crate::sfnt::FontFace;
     use crate::source::YamlPromptSource;
     use crate::textarea::rc_to_cursor;
+
+    fn test_load_dir(dir: &std::path::Path) -> Catalog {
+        let src = YamlPromptSource::new(dir.to_path_buf());
+        let secrets = SopsSecretSource::from_dir(dir);
+        load_catalog_from(&src, &secrets)
+    }
 
     fn spec_step_string(specs: &[TriggerSpec<'_>], buf: &mut Vec<char>, ch: char) -> Option<FireAction> {
         buf.push(ch);
@@ -2270,7 +2255,7 @@ mod tests {
             "matches:\n  - label: \"Triggerless vault root credential for region ap-northeast-1\"\n    replace: \"SYNTH_NON_LIVE_TEST_VAL\"\n",
         )
         .unwrap();
-        let adv_cat = load_catalog(&td);
+        let adv_cat = test_load_dir(&td);
         assert!(adv_cat.errors.is_empty(), "unexpected YAML errors: {:?}", adv_cat.errors);
         assert_eq!(adv_cat.entries.len(), 4, "all W4A/W4B/W4C/W4D/W4E entries must load");
 
@@ -2294,19 +2279,33 @@ mod tests {
         assert!(adv_cat.entries[hits[0].idx].is_secret());
 
         fs::write(td.join("broken.yml"), "matches:\n  - trigger: \"unclosed\n").unwrap();
-        let err_cat = load_catalog(&td);
+        let err_cat = test_load_dir(&td);
         assert_eq!(err_cat.errors.len(), 1, "broken YAML file MUST record loud diagnostic in cat.errors");
         let _ = fs::remove_file(td.join("broken.yml"));
 
         let bomb = format!("{}{}", "{\"a\":".repeat(30), "}".repeat(30));
         fs::write(td.join("user.yml"), &bomb).unwrap();
-        assert!(save_user_snippet(&td, &adv_cat, ":new2", "", "v").is_err(), "depth bomb must fail closed");
-        assert!(delete_user_snippet(&td, ":doc").is_err(), "delete on depth bomb must fail closed");
+        let yaml_src = YamlPromptSource::new(td.clone());
+        let bomb_req = UpsertPrompt {
+            id: None,
+            title: String::new(),
+            triggers: vec![":new2".into()],
+            replace: "v".into(),
+            tags: Vec::new(),
+            word: false,
+            propagate_case: false,
+        };
+        assert!(yaml_src.upsert(&bomb_req).is_err(), "depth bomb must fail closed");
+        assert!(yaml_src.delete("yaml:user.yml:0").is_err(), "delete on depth bomb must fail closed");
         assert_eq!(fs::read_to_string(td.join("user.yml")).unwrap(), bomb);
         let _ = fs::remove_dir_all(&td);
         println!("PASS: YAML 1.2 + RFC 8259 surrogates + W4A..W4E + $|$ cursor + >64-char M1 search + loud error refusals");
 
         let mut gbuf = [0u8; 256];
+        let mut fake_gids = [0u16; 128];
+        for (i, slot) in fake_gids.iter_mut().enumerate() {
+            *slot = i as u16;
+        }
         for round in 0..5_000u64 {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407 ^ round);
             for chunk in gbuf.as_chunks_mut::<8>().0 {
@@ -2322,9 +2321,7 @@ mod tests {
                 gbuf[14..18].copy_from_slice(b"kern");
             }
             let len = (rng as usize) % gbuf.len();
-            let slice = &gbuf[..len];
-            let lookups = FontFace::extract_kern_lookups(slice);
-            let _ = FontFace::eval_gpos_kern(slice, &lookups, (round & 0xff) as u16, ((round >> 8) & 0xff) as u16);
+            let _ = FontFace::bake_gpos_ascii_kern(&gbuf[..len], &fake_gids);
         }
 
         // Real 14-prompt scaling benchmark (live PTT when available, else deterministic 14-prompt fixture)
@@ -2394,7 +2391,7 @@ mod tests {
         let fonts = FontStack::load_system()?;
         let kern_pairs = [('A', 'V'), ('T', 'o'), ('V', 'a'), ('W', 'a'), ('Y', 'o'), ('P', '.'), ('F', 'a')]
             .into_iter()
-            .filter(|&(a, b)| fonts.sans.pair_kern_px(fonts.sans.glyph_id(a), fonts.sans.glyph_id(b), 16.0).abs() > 0.001)
+            .filter(|&(a, b)| fonts.pair_kern_px(a, b, 16.0).abs() > 0.001)
             .count();
         assert!(kern_pairs >= 4, "GPOS pair kerning failed on standard pairs");
         println!("PASS: Cycle-safe FontStack + FreeType (.otf/.ttf) + OpenType GPOS bounds-checked kerning verified");

@@ -105,8 +105,8 @@ pub fn cursor_to_rc(text: &str, lines: &[Range<usize>], cursor: usize) -> (usize
     (last, text[lr.start..lr.end].chars().count())
 }
 
-/// Exact inverse of `cursor_to_rc`: maps `(vis_row, vis_col)` to a valid UTF-8 byte offset.
-#[allow(dead_code)]
+/// Exact inverse of `cursor_to_rc`: maps `(vis_row, vis_col)` to a valid UTF-8 byte offset (used by verification tests).
+#[cfg(test)]
 pub fn rc_to_cursor(text: &str, lines: &[Range<usize>], row: usize, col: usize) -> usize {
     if lines.is_empty() {
         return 0;

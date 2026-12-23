@@ -42,9 +42,40 @@ pub trait PromptSource {
     fn load(&self, errors: &mut Vec<String>) -> Vec<SourceRecord>;
     fn upsert(&self, req: &UpsertPrompt) -> Result<String, String>;
     fn delete(&self, id: &str) -> Result<(), String>;
-    fn external_edit_target(&self) -> Option<PathBuf> {
-        None
+}
+
+/// Single cycle-safe (`(dev, ino)`) directory walker returning sorted directories and visible `.yml`/`.yaml` files.
+fn walk_yaml_tree(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited: HashSet<(u64, u64)> = HashSet::new();
+    while let Some(d) = stack.pop() {
+        #[cfg(unix)]
+        if let Ok(m) = fs::metadata(&d) {
+            use std::os::unix::fs::MetadataExt;
+            if !m.is_dir() || !visited.insert((m.dev(), m.ino())) {
+                continue;
+            }
+        }
+        dirs.push(d.clone());
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            let Some(ns) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            if ns.starts_with('.') || ns.starts_with('_') {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&p) else { continue };
+            if meta.is_dir() {
+                stack.push(p);
+            } else if ns.ends_with(".yml") || ns.ends_with(".yaml") {
+                files.push(p);
+            }
+        }
     }
+    (dirs, files)
 }
 
 fn fnv1a_u64(mut h: u64, v: u64) -> u64 {
@@ -113,15 +144,6 @@ impl PttPromptSource {
             db_path,
             container_id,
         })
-    }
-
-    #[allow(dead_code)]
-    pub fn with_db(ptt_bin: PathBuf, db_path: PathBuf) -> Self {
-        Self {
-            ptt_bin,
-            db_path: Some(db_path),
-            container_id: "note/brev-prompts".into(),
-        }
     }
 
     fn run_ptt(&self, args: &[&str], stdin_data: Option<&str>) -> Result<String, String> {
@@ -522,18 +544,6 @@ impl YamlPromptSource {
         }
         Ok(())
     }
-
-    pub fn delete_by_trigger(&self, primary_trig: &str) -> Result<bool, String> {
-        let file = self.primary_file();
-        let mut ms = self.load_editable_strict(&file)?;
-        let before = ms.len();
-        ms.retain(|m| !m.triggers.iter().any(|t| t == primary_trig));
-        if ms.len() == before {
-            return Ok(false);
-        }
-        self.write_editable_atomic(&file, &ms)?;
-        Ok(true)
-    }
 }
 
 fn is_secret_path(ns: &str, real: &Path) -> bool {
@@ -546,26 +556,7 @@ impl PromptSource for YamlPromptSource {
     }
 
     fn watch_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        let mut stack = vec![self.dir.clone()];
-        let mut visited = HashSet::new();
-        while let Some(d) = stack.pop() {
-            #[cfg(unix)]
-            if let Ok(m) = fs::metadata(&d) {
-                use std::os::unix::fs::MetadataExt;
-                if !m.is_dir() || !visited.insert((m.dev(), m.ino())) {
-                    continue;
-                }
-            }
-            dirs.push(d.clone());
-            if let Ok(rd) = fs::read_dir(&d) {
-                for ent in rd.flatten() {
-                    if ent.path().is_dir() {
-                        stack.push(ent.path());
-                    }
-                }
-            }
-        }
+        let (mut dirs, _) = walk_yaml_tree(&self.dir);
         if dirs.is_empty() {
             dirs.push(self.dir.clone());
         }
@@ -573,28 +564,12 @@ impl PromptSource for YamlPromptSource {
     }
 
     fn watch_fingerprint(&self) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for d in self.watch_dirs() {
-            if let Ok(rd) = fs::read_dir(&d) {
-                let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                paths.sort();
-                for p in paths {
-                    if let Some(ns) = p.file_name().and_then(|n| n.to_str())
-                        && !ns.starts_with('.')
-                        && (ns.ends_with(".yml") || ns.ends_with(".yaml"))
-                    {
-                        h = hash_file_meta(h, &p);
-                    }
-                }
-            }
-        }
-        h
+        let (_, files) = walk_yaml_tree(&self.dir);
+        files.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, p| hash_file_meta(h, p))
     }
 
     fn load(&self, errors: &mut Vec<String>) -> Vec<SourceRecord> {
         let mut records = Vec::new();
-        let mut stack = vec![self.dir.clone()];
-        let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
         let editable_name = self
             .primary_file()
             .file_name()
@@ -602,73 +577,51 @@ impl PromptSource for YamlPromptSource {
             .unwrap_or("prompts.yml")
             .to_owned();
 
-        while let Some(d) = stack.pop() {
-            #[cfg(unix)]
-            if let Ok(dm) = fs::metadata(&d) {
-                use std::os::unix::fs::MetadataExt;
-                if !visited_dirs.insert((dm.dev(), dm.ino())) {
-                    continue;
-                }
+        let (_, files) = walk_yaml_tree(&self.dir);
+        for path in files {
+            let Some(ns) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if is_secret_path(ns, &real) {
+                continue;
             }
-            let Ok(rd) = fs::read_dir(&d) else { continue };
-            let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for path in paths {
-                let Some(ns) = path.file_name().and_then(|n| n.to_str()) else { continue };
-                if ns.starts_with('.') || ns.starts_with('_') {
+            let is_editable = ns == editable_name || ns == "prompts.yml" || ns == "user.yml";
+            let raw_file = match fs::read_to_string(&real) {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = format!("{ns}: {e}");
+                    eprintln!("brev: {msg}");
+                    errors.push(msg);
                     continue;
                 }
-                let Ok(meta) = fs::metadata(&path) else { continue };
-                if meta.is_dir() {
-                    stack.push(path);
+            };
+            let text = ZeroStr::new(raw_file);
+            let ms = match parse_matches_doc(&text, false, false) {
+                Ok(m) => m,
+                Err(e) => {
+                    let msg = format!("{ns}: {e}");
+                    eprintln!("brev: YAML error in {}: {e}", path.display());
+                    errors.push(msg);
                     continue;
                 }
-                if !ns.ends_with(".yml") && !ns.ends_with(".yaml") {
+            };
+            for (ord, m) in ms.into_iter().enumerate() {
+                if !m.has_replace || m.replace.is_empty() {
                     continue;
                 }
-                let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if is_secret_path(ns, &real) {
-                    continue;
-                }
-                let is_editable = ns == editable_name || ns == "prompts.yml" || ns == "user.yml";
-                let raw_file = match fs::read_to_string(&real) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let msg = format!("{ns}: {e}");
-                        eprintln!("brev: {msg}");
-                        errors.push(msg);
-                        continue;
-                    }
-                };
-                let text = ZeroStr::new(raw_file);
-                let ms = match parse_matches_doc(&text, false, false) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let msg = format!("{ns}: {e}");
-                        eprintln!("brev: YAML error in {}: {e}", path.display());
-                        errors.push(msg);
-                        continue;
-                    }
-                };
-                for (ord, m) in ms.into_iter().enumerate() {
-                    if !m.has_replace || m.replace.is_empty() {
-                        continue;
-                    }
-                    records.push(SourceRecord {
-                        id: is_editable.then(|| format!("yaml:{ns}:{ord}")),
-                        title: m.label.unwrap_or_default(),
-                        triggers: m.triggers,
-                        replace: m.replace,
-                        tags: m.tags,
-                        word: m.left_word && m.right_word,
-                        left_word: m.left_word,
-                        right_word: m.right_word,
-                        propagate_case: m.propagate_case,
-                        date_vars: m.date_vars,
-                        editable: is_editable,
-                        secret: None,
-                    });
-                }
+                records.push(SourceRecord {
+                    id: is_editable.then(|| format!("yaml:{ns}:{ord}")),
+                    title: m.label.unwrap_or_default(),
+                    triggers: m.triggers,
+                    replace: m.replace,
+                    tags: m.tags,
+                    word: m.left_word && m.right_word,
+                    left_word: m.left_word,
+                    right_word: m.right_word,
+                    propagate_case: m.propagate_case,
+                    date_vars: m.date_vars,
+                    editable: is_editable,
+                    secret: None,
+                });
             }
         }
         records
@@ -727,10 +680,6 @@ impl PromptSource for YamlPromptSource {
         ms.remove(idx);
         self.write_editable_atomic(&target_file, &ms)
     }
-
-    fn external_edit_target(&self) -> Option<PathBuf> {
-        Some(self.primary_file())
-    }
 }
 
 // --- Orthogonal Read-Only SOPS Secret Source (`0` resident RAM, never enters PTT) ---
@@ -755,6 +704,7 @@ impl SopsSecretSource {
         Self { files, scan_dir }
     }
 
+    #[cfg(test)]
     pub fn from_dir(dir: &Path) -> Self {
         Self {
             files: Vec::new(),
@@ -811,36 +761,12 @@ impl SopsSecretSource {
             }
         }
         if let Some(dir) = &self.scan_dir {
-            let mut stack = vec![dir.clone()];
-            let mut visited = HashSet::new();
-            while let Some(d) = stack.pop() {
-                #[cfg(unix)]
-                if let Ok(dm) = fs::metadata(&d) {
-                    use std::os::unix::fs::MetadataExt;
-                    if !visited.insert((dm.dev(), dm.ino())) {
-                        continue;
-                    }
-                }
-                let Ok(rd) = fs::read_dir(&d) else { continue };
-                let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                entries.sort();
-                for path in entries {
-                    let Some(ns) = path.file_name().and_then(|n| n.to_str()) else { continue };
-                    if ns.starts_with('.') || ns.starts_with('_') {
-                        continue;
-                    }
-                    let Ok(meta) = fs::metadata(&path) else { continue };
-                    if meta.is_dir() {
-                        stack.push(path);
-                        continue;
-                    }
-                    if !ns.ends_with(".yml") && !ns.ends_with(".yaml") {
-                        continue;
-                    }
-                    let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                    if is_secret_path(ns, &real) {
-                        paths.push(real);
-                    }
+            let (_, files) = walk_yaml_tree(dir);
+            for path in files {
+                let Some(ns) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if is_secret_path(ns, &real) {
+                    paths.push(real);
                 }
             }
         }

@@ -4,12 +4,12 @@ use std::ffi::CString;
 use std::fs;
 use std::iter::Peekable;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use saphyr_parser::{Event, Parser, ScalarStyle, StrInput};
 
 use crate::automaton::signature_u64;
-use crate::source::{PromptSource, SopsSecretSource, SourceRecord, UpsertPrompt, YamlPromptSource};
+use crate::source::SourceRecord;
 
 unsafe extern "C" {
     fn br_strftime_now(fmt: *const i8, out: *mut i8, cap: usize) -> usize;
@@ -768,7 +768,7 @@ pub fn parse_matches_doc(raw: &str, skip_replace: bool, strict: bool) -> Result<
     }
 
     if strict && !found_matches_key {
-        return Err("Missing 'matches:' key in YAML file (press Alt+E to inspect)".into());
+        return Err("Missing 'matches:' key in YAML file".into());
     }
     Ok(out)
 }
@@ -856,42 +856,4 @@ pub fn parse_tags_input(raw_tags: &str) -> Vec<String> {
         }
     }
     out
-}
-
-/// Convenience loader for directory-based YAML + in-directory secret fixtures (used by tests and CLI helpers).
-#[allow(dead_code)]
-pub fn load_catalog(dir: &Path) -> Catalog {
-    let src = YamlPromptSource::new(dir.to_path_buf());
-    let secrets = SopsSecretSource::from_dir(dir);
-    crate::source::load_catalog_from(&src, &secrets)
-}
-
-#[allow(dead_code)]
-pub fn save_user_snippet(dir: &Path, cat: &Catalog, raw_trig: &str, raw_label: &str, replace: &str) -> Result<String, String> {
-    if replace.is_empty() {
-        return Err("Replacement text cannot be empty".into());
-    }
-    let existing: HashSet<&str> = cat.trigs.iter().map(|&sp| cat.str(sp)).collect();
-    let triggers = parse_triggers_input(raw_trig, &existing, true)?;
-    let primary = triggers[0].clone();
-    let src = YamlPromptSource::new(dir.to_path_buf());
-    src.upsert(&UpsertPrompt {
-        id: None,
-        title: raw_label.trim().to_owned(),
-        triggers,
-        replace: replace.to_owned(),
-        tags: Vec::new(),
-        word: false,
-        propagate_case: false,
-    })?;
-    Ok(primary)
-}
-
-#[allow(dead_code)]
-pub fn delete_user_snippet(dir: &Path, primary_trig: &str) -> Result<bool, String> {
-    if primary_trig.is_empty() {
-        return Ok(false);
-    }
-    let src = YamlPromptSource::new(dir.to_path_buf());
-    src.delete_by_trigger(primary_trig)
 }

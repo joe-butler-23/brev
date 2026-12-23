@@ -9,7 +9,7 @@ unsafe extern "C" {
     fn br_ft_sfnt_table(face: *mut c_void, tag: u32, out: *mut u8, cap: usize) -> usize;
     fn br_ft_close_face(face: *mut c_void);
     fn br_ft_glyph_id(face: *mut c_void, cp: u32) -> u32;
-    fn br_ft_legacy_kern_f(face: *mut c_void, left_gid: u32, right_gid: u32, size_26_6: u32) -> f32;
+    fn br_ft_legacy_kern_u(face: *mut c_void, left_gid: u32, right_gid: u32) -> i32;
     fn br_ft_render_direct(
         face: *mut c_void,
         gid: u32,
@@ -39,11 +39,9 @@ fn be_u32(d: &[u8], o: usize) -> u32 {
 
 pub struct FontFace {
     ft: *mut c_void,
-    gpos: Vec<u8>,
-    gpos_kern_lookups: Vec<u16>,
     adv_units: Vec<u16>,
     ascii_gid: [u16; 128],
-    has_legacy_kern: bool,
+    ascii_kern: Box<[i16; 96 * 96]>,
     pub upm: f32,
     pub ascent: f32,
 }
@@ -51,7 +49,6 @@ pub struct FontFace {
 #[derive(Clone, Copy, Default)]
 pub struct GlyphSlot {
     key: u64,
-    pub gid: u16,
     pub adv: f32,
     pub xmin: i32,
     pub ymin: i32,
@@ -87,12 +84,6 @@ impl FontFace {
         if ft.is_null() {
             return None;
         }
-        let gpos = Self::load_table(ft, *b"GPOS");
-        let gpos_kern_lookups = if gpos.len() > 10 {
-            Self::extract_kern_lookups(&gpos)
-        } else {
-            Vec::new()
-        };
         let hhea = Self::load_table(ft, *b"hhea");
         let hmtx = Self::load_table(ft, *b"hmtx");
         let nhm = if hhea.len() >= 36 {
@@ -105,14 +96,29 @@ impl FontFace {
         for (cp, slot) in ascii_gid.iter_mut().enumerate() {
             *slot = (unsafe { br_ft_glyph_id(ft, cp as u32) }) as u16;
         }
-        let has_legacy_kern = gpos_kern_lookups.is_empty() && has_kern != 0;
+        let gpos = Self::load_table(ft, *b"GPOS");
+        let (mut ascii_kern, has_gpos_kern) = Self::bake_gpos_ascii_kern(&gpos, &ascii_gid);
+        drop(gpos);
+        if !has_gpos_kern && has_kern != 0 {
+            for l in 0..96usize {
+                let lg = ascii_gid[l + 32] as u32;
+                if lg == 0 {
+                    continue;
+                }
+                for r in 0..96usize {
+                    let rg = ascii_gid[r + 32] as u32;
+                    if rg != 0 {
+                        let k = unsafe { br_ft_legacy_kern_u(ft, lg, rg) };
+                        ascii_kern[l * 96 + r] = k.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    }
+                }
+            }
+        }
         Some(Self {
             ft,
-            gpos,
-            gpos_kern_lookups,
             adv_units,
             ascii_gid,
-            has_legacy_kern,
+            ascii_kern,
             upm: upm.max(1) as f32,
             ascent: asc as f32,
         })
@@ -225,17 +231,25 @@ impl FontFace {
         be_i16(d, off)
     }
 
-    pub fn eval_gpos_kern(d: &[u8], lookups: &[u16], left: u16, right: u16) -> i32 {
+    /// Compiles OpenType GPOS PairPos (Format 1 & Format 2 class kerning) once into a dense 18 KiB ASCII matrix,
+    /// allowing the raw 60+ KiB GPOS table to be dropped immediately and turning runtime kerning into a single O(1) load.
+    pub fn bake_gpos_ascii_kern(d: &[u8], ascii_gid: &[u16; 128]) -> (Box<[i16; 96 * 96]>, bool) {
+        let mut table: Box<[i16; 96 * 96]> = vec![0i16; 96 * 96].into_boxed_slice().try_into().unwrap();
+        if d.len() <= 10 {
+            return (table, false);
+        }
+        let lookups = Self::extract_kern_lookups(d);
         let ll = be_u16(d, 8) as usize;
-        if ll == 0 || ll >= d.len() {
-            return 0;
+        if lookups.is_empty() || ll == 0 || ll >= d.len() {
+            return (table, false);
         }
         let ll_cnt = be_u16(d, ll) as usize;
-        let mut total = 0i32;
-        for &li in lookups {
+        let mut matched = [false; 96 * 96];
+        for &li in &lookups {
             if (li as usize) >= ll_cnt {
                 continue;
             }
+            matched.fill(false);
             let lrec = ll.saturating_add(be_u16(d, ll.saturating_add(2 + li as usize * 2)) as usize);
             if lrec >= d.len() {
                 continue;
@@ -260,54 +274,86 @@ impl FontFace {
                 }
                 let fmt = be_u16(d, st);
                 let cov = st.saturating_add(be_u16(d, st.saturating_add(2)) as usize);
-                let Some(cov_idx) = Self::coverage_index(d, cov, left) else { continue };
                 let vf1 = be_u16(d, st.saturating_add(4));
                 let vf2 = be_u16(d, st.saturating_add(6));
+                if (vf1 & 0x0004) == 0 {
+                    continue;
+                }
                 let v1_len = (vf1.count_ones() as usize) * 2;
                 let v2_len = (vf2.count_ones() as usize) * 2;
                 if fmt == 1 {
                     let pset_cnt = be_u16(d, st.saturating_add(8)) as usize;
-                    if (cov_idx as usize) >= pset_cnt {
-                        continue;
-                    }
-                    let pset = st.saturating_add(be_u16(d, st.saturating_add(10 + cov_idx as usize * 2)) as usize);
                     let stride = 2 + v1_len + v2_len;
-                    if let Some((_, rec)) = Self::bsearch_range(d, pset.saturating_add(2), be_u16(d, pset) as usize, stride, right, false) {
-                        total = total.saturating_add(Self::value_x_advance(d, rec.saturating_add(2), vf1) as i32);
-                        break;
+                    for l in 0..96usize {
+                        let lg = ascii_gid[l + 32];
+                        let Some(cov_idx) = Self::coverage_index(d, cov, lg) else { continue };
+                        if (cov_idx as usize) >= pset_cnt {
+                            continue;
+                        }
+                        let pset = st.saturating_add(be_u16(d, st.saturating_add(10 + cov_idx as usize * 2)) as usize);
+                        let pcnt = be_u16(d, pset) as usize;
+                        let row = l * 96;
+                        for r in 0..96usize {
+                            if matched[row + r] {
+                                continue;
+                            }
+                            if let Some((_, rec)) =
+                                Self::bsearch_range(d, pset.saturating_add(2), pcnt, stride, ascii_gid[r + 32], false)
+                            {
+                                table[row + r] = table[row + r].saturating_add(Self::value_x_advance(d, rec.saturating_add(2), vf1));
+                                matched[row + r] = true;
+                            }
+                        }
                     }
                 } else if fmt == 2 {
                     let cd1 = st.saturating_add(be_u16(d, st.saturating_add(8)) as usize);
                     let cd2 = st.saturating_add(be_u16(d, st.saturating_add(10)) as usize);
                     let c1_cnt = be_u16(d, st.saturating_add(12)) as usize;
                     let c2_cnt = be_u16(d, st.saturating_add(14)) as usize;
-                    let (c1, c2) = (Self::class_def(d, cd1, left) as usize, Self::class_def(d, cd2, right) as usize);
-                    if c1 < c1_cnt && c2 < c2_cnt {
-                        let cell = st
-                            .saturating_add(16)
-                            .saturating_add(c1.saturating_mul(c2_cnt).saturating_add(c2).saturating_mul(v1_len + v2_len));
-                        if cell < d.len() {
-                            total = total.saturating_add(Self::value_x_advance(d, cell, vf1) as i32);
-                            break;
+                    let rec_len = v1_len + v2_len;
+                    let mut c2s = [usize::MAX; 96];
+                    for r in 0..96usize {
+                        let c2 = Self::class_def(d, cd2, ascii_gid[r + 32]) as usize;
+                        if c2 < c2_cnt {
+                            c2s[r] = c2;
+                        }
+                    }
+                    for l in 0..96usize {
+                        let lg = ascii_gid[l + 32];
+                        if Self::coverage_index(d, cov, lg).is_none() {
+                            continue;
+                        }
+                        let c1 = Self::class_def(d, cd1, lg) as usize;
+                        if c1 >= c1_cnt {
+                            continue;
+                        }
+                        let row = l * 96;
+                        let row_base = st.saturating_add(16).saturating_add(c1.saturating_mul(c2_cnt).saturating_mul(rec_len));
+                        for r in 0..96usize {
+                            if matched[row + r] || c2s[r] == usize::MAX {
+                                continue;
+                            }
+                            let cell = row_base.saturating_add(c2s[r].saturating_mul(rec_len));
+                            if cell < d.len() {
+                                table[row + r] = table[row + r].saturating_add(Self::value_x_advance(d, cell, vf1));
+                                matched[row + r] = true;
+                            }
                         }
                     }
                 }
             }
         }
-        total
+        (table, true)
     }
 
-    /// Exact OpenType GPOS PairPos (Format 1 & Format 2 class kerning) + FreeType legacy `kern`.
-    pub fn pair_kern_px(&self, left: u16, right: u16, px_size: f32) -> f32 {
-        if !self.gpos_kern_lookups.is_empty() {
-            let total = Self::eval_gpos_kern(&self.gpos, &self.gpos_kern_lookups, left, right);
-            return total as f32 * (px_size / self.upm);
+    #[inline]
+    pub fn ascii_kern_px(&self, prev: char, ch: char, px_size: f32) -> f32 {
+        let (a, b) = (prev as u32, ch as u32);
+        if (32..128).contains(&a) && (32..128).contains(&b) {
+            self.ascii_kern[(a - 32) as usize * 96 + (b - 32) as usize] as f32 * (px_size / self.upm)
+        } else {
+            0.0
         }
-        if self.has_legacy_kern {
-            let s26 = (px_size * 64.0).round().max(64.0) as u32;
-            return unsafe { br_ft_legacy_kern_f(self.ft, left as u32, right as u32, s26) };
-        }
-        0.0
     }
 }
 
@@ -439,15 +485,14 @@ impl FontStack {
     }
 
     #[inline]
+    pub fn pair_kern_px(&self, prev: char, ch: char, px_size: f32) -> f32 {
+        self.sans.ascii_kern_px(prev, ch, px_size)
+    }
+
+    #[inline]
     pub fn char_step_px(&self, px_size: f32, prev: Option<char>, ch: char) -> f32 {
-        let (fid, f, gid) = self.resolve(ch);
-        let kern = match prev {
-            Some(pch) => {
-                let (pfid, _, pg) = self.resolve(pch);
-                if pfid == fid { f.pair_kern_px(pg, gid, px_size) } else { 0.0 }
-            }
-            None => 0.0,
-        };
+        let (_, f, gid) = self.resolve(ch);
+        let kern = prev.map_or(0.0, |p| self.sans.ascii_kern_px(p, ch, px_size));
         kern + f.h_advance_px(gid, px_size)
     }
 
@@ -465,21 +510,16 @@ impl FontStack {
     pub fn fit_tail_start(&self, px_size: f32, s: &str, max_w: f32) -> usize {
         let mut start = s.len();
         let mut w = 0.0f32;
-        let mut right: Option<(u8, u16)> = None;
+        let mut right: Option<char> = None;
         for (i, ch) in s.char_indices().rev() {
-            let (fid, f, gid) = self.resolve(ch);
-            let mut dw = f.h_advance_px(gid, px_size);
-            if let Some((rfid, rg)) = right
-                && rfid == fid
-            {
-                dw += f.pair_kern_px(gid, rg, px_size);
-            }
+            let (_, f, gid) = self.resolve(ch);
+            let dw = f.h_advance_px(gid, px_size) + right.map_or(0.0, |r| self.sans.ascii_kern_px(ch, r, px_size));
             if w + dw > max_w {
                 break;
             }
             w += dw;
             start = i;
-            right = Some((fid, gid));
+            right = Some(ch);
         }
         start
     }
@@ -538,7 +578,6 @@ impl FontStack {
 
         let sl = GlyphSlot {
             key,
-            gid,
             adv,
             xmin,
             ymin,
