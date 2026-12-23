@@ -68,39 +68,20 @@ const BODY_FONT_PX: f32 = 14.0;
 const BODY_LINE_H: f32 = 20.0;
 const BODY_VIS_ROWS: usize = 12;
 
-// High-contrast calm dark palette (BGRA for surfaces, RGB for text/borders)
-const BG: [u8; 4] = [0x16, 0x12, 0x10, 0xfc];
-const SURFACE: [u8; 4] = [0x23, 0x1c, 0x18, 0xff];
-const SURFACE_HI: [u8; 4] = [0x3d, 0x2e, 0x26, 0xff];
-const SEL_BG: [u8; 4] = [0x6b, 0x4d, 0x3b, 0xff];
-const SCROLL_THUMB: [u8; 4] = [0x74, 0x66, 0x5c, 0xd0];
-const BORDER_DIM: [u8; 3] = [0x3a, 0x44, 0x58];
-const ACCENT: [u8; 3] = [0x9c, 0xe0, 0xdf];
-const ACCENT_HI: [u8; 3] = [0xb8, 0xe0, 0x9c];
-const FG: [u8; 3] = [0xff, 0xff, 0xff];
-const FG_DIM: [u8; 3] = [0xa8, 0xb3, 0xc7];
-const URGENT: [u8; 3] = [0xf2, 0x8b, 0x94];
-
-// Dark-mode stem-weight compensation LUT: maps FreeType linear coverage a -> round(255 * (a/255)^(1/1.45))
-// so light text on dark backgrounds has crisp, Skia/Kitty-equivalent stroke weight with 0 float ops/pixel.
-const DARK_MODE_GAMMA: [u8; 256] = [
-      0,   6,  10,  13,  16,  19,  21,  24,  26,  28,  30,  32,  34,  36,  38,  40,
-     42,  43,  45,  47,  49,  50,  52,  54,  55,  57,  58,  60,  61,  63,  64,  66,
-     67,  69,  70,  71,  73,  74,  76,  77,  78,  80,  81,  82,  84,  85,  86,  87,
-     89,  90,  91,  92,  94,  95,  96,  97,  98, 100, 101, 102, 103, 104, 106, 107,
-    108, 109, 110, 111, 112, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-    126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-    142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157,
-    158, 159, 160, 161, 162, 163, 164, 165, 165, 166, 167, 168, 169, 170, 171, 172,
-    173, 174, 175, 176, 177, 178, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187,
-    187, 188, 189, 190, 191, 192, 193, 194, 195, 195, 196, 197, 198, 199, 200, 201,
-    201, 202, 203, 204, 205, 206, 207, 207, 208, 209, 210, 211, 212, 212, 213, 214,
-    215, 216, 217, 217, 218, 219, 220, 221, 221, 222, 223, 224, 225, 226, 226, 227,
-    228, 229, 230, 230, 231, 232, 233, 233, 234, 235, 236, 237, 237, 238, 239, 240,
-    241, 241, 242, 243, 244, 244, 245, 246, 247, 247, 248, 249, 250, 250, 251, 252,
-    253, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-];
+// Nord Snow Storm (inverse Nord) palette — BGRA for surfaces, RGB for text/borders.
+// Contrasts crisply against Nord Polar Night (#2e3440) desktop surfaces with WCAG AA/AAA ink.
+const BG: [u8; 4] = [0xf0, 0xe9, 0xe5, 0xfc];           // #e5e9f0 (Nord5)
+const SURFACE: [u8; 4] = [0xfa, 0xf7, 0xf5, 0xff];      // #f5f7fa (Arctic snow lift)
+const SURFACE_HI: [u8; 4] = [0xe9, 0xde, 0xd8, 0xff];   // #d8dee9 (Nord4)
+const SEL_BG: [u8; 4] = [0xeb, 0xdc, 0xc7, 0xff];       // #c7dceb (Nord Frost selection tint)
+const SCROLL_THUMB: [u8; 4] = [0xb8, 0xa5, 0x9a, 0xd0]; // #9aa5b8 (Nord slate)
+const BORDER_DIM: [u8; 3] = [0xb6, 0xc0, 0xd0];         // #b6c0d0 (crisp frost hairline)
+const ACCENT: [u8; 3] = [0x26, 0x5b, 0x66];             // #265b66 (deep Nord7 Frost teal, 5.5:1 on Nord4)
+const ACCENT_HI: [u8; 3] = [0x46, 0x6f, 0x40];          // #466f40 (deep Nord14 Aurora sage, 5.4:1)
+const FG: [u8; 3] = [0x2e, 0x34, 0x40];                 // #2e3440 (Nord0, 11.6:1 on card)
+const FG_LIST: [u8; 3] = [0x3b, 0x42, 0x52];            // #3b4252 (Nord1, 8.3:1 on frame)
+const FG_DIM: [u8; 3] = [0x5c, 0x67, 0x7d];             // #5c677d (muted slate, 5.3:1)
+const URGENT: [u8; 3] = [0xb0, 0x43, 0x4e];             // #b0434e (Nord11 red, 5.2:1)
 
 struct Canvas<'a> {
     buf: &'a mut [u8],
@@ -351,11 +332,10 @@ impl<'a> Canvas<'a> {
                 if px < 0 || px >= self.pw {
                     continue;
                 }
-                let raw_a = alpha[row_off + gx];
-                if raw_a == 0 {
+                let a = alpha[row_off + gx] as u32;
+                if a == 0 {
                     continue;
                 }
-                let a = DARK_MODE_GAMMA[raw_a as usize] as u32;
                 let idx = ((py * self.pw + px) * 4) as usize;
                 let inv = 255 - a;
                 self.buf[idx] = ((rgb[2] as u32 * a + self.buf[idx] as u32 * inv) / 255) as u8;
@@ -828,7 +808,7 @@ impl Engine {
                     } else {
                         (self.cat.str(ent.summary), hit.sum_hi)
                     };
-                    let fg = if selected { ACCENT } else { [0xd8, 0xe1, 0xee] };
+                    let fg = if selected { ACCENT } else { FG_LIST };
                     c.draw_line(fonts, 14.0, LEFT_X + 10.0, y + 6.0, LEFT_W - 18.0, fg, hi, ACCENT_HI, label);
                 }
                 y += 32.0;
@@ -845,8 +825,8 @@ impl Engine {
 
         // --- Right Pane: Pure Prompt Surface (`#tag` Quietly in Bottom-Right) ---
         let body_active = self.focus == Focus::Body;
-        let card_border = body_active.then_some((1.0, ACCENT));
-        c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, card_border);
+        let card_border = if body_active { (1.0, ACCENT) } else { (1.0, BORDER_DIM) };
+        c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, Some(card_border));
 
         if self.draft.is_secret {
             if self.reveal_secret
