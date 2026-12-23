@@ -5,16 +5,10 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 unsafe extern "C" {
-    fn br_ft_open_face(
-        path: *const i8,
-        upm_out: *mut i32,
-        asc_out: *mut i32,
-        gpos_out: *mut *mut u8,
-        gpos_len_out: *mut usize,
-    ) -> *mut c_void;
-    fn br_ft_close_face(face: *mut c_void, gpos_buf: *mut u8);
+    fn br_ft_open_face(path: *const i8, upm_out: *mut i32, asc_out: *mut i32, has_kern_out: *mut i32) -> *mut c_void;
+    fn br_ft_sfnt_table(face: *mut c_void, tag: u32, out: *mut u8, cap: usize) -> usize;
+    fn br_ft_close_face(face: *mut c_void);
     fn br_ft_glyph_id(face: *mut c_void, cp: u32) -> u32;
-    fn br_ft_advance_f(face: *mut c_void, gid: u32, size_26_6: u32) -> f32;
     fn br_ft_legacy_kern_f(face: *mut c_void, left_gid: u32, right_gid: u32, size_26_6: u32) -> f32;
     fn br_ft_render_direct(
         face: *mut c_void,
@@ -45,9 +39,11 @@ fn be_u32(d: &[u8], o: usize) -> u32 {
 
 pub struct FontFace {
     ft: *mut c_void,
-    gpos_ptr: *mut u8,
-    gpos_len: usize,
+    gpos: Vec<u8>,
     gpos_kern_lookups: Vec<u16>,
+    adv_units: Vec<u16>,
+    ascii_gid: [u16; 128],
+    has_legacy_kern: bool,
     pub upm: f32,
     pub ascent: f32,
 }
@@ -72,27 +68,51 @@ pub struct FontStack {
 }
 
 impl FontFace {
+    fn load_table(ft: *mut c_void, tag: [u8; 4]) -> Vec<u8> {
+        let t = u32::from_be_bytes(tag);
+        let len = unsafe { br_ft_sfnt_table(ft, t, ptr::null_mut(), 0) };
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; len];
+        let got = unsafe { br_ft_sfnt_table(ft, t, buf.as_mut_ptr(), len) };
+        buf.truncate(got);
+        buf
+    }
+
     pub fn open(path: &Path) -> Option<Self> {
         let cs = CString::new(path.to_str()?).ok()?;
-        let mut upm = 1000i32;
-        let mut asc = 800i32;
-        let mut gpos_ptr: *mut u8 = ptr::null_mut();
-        let mut gpos_len = 0usize;
-        let ft = unsafe { br_ft_open_face(cs.as_ptr(), &mut upm, &mut asc, &mut gpos_ptr, &mut gpos_len) };
+        let (mut upm, mut asc, mut has_kern) = (1000i32, 800i32, 0i32);
+        let ft = unsafe { br_ft_open_face(cs.as_ptr(), &mut upm, &mut asc, &mut has_kern) };
         if ft.is_null() {
             return None;
         }
-        let gpos_kern_lookups = if !gpos_ptr.is_null() && gpos_len > 10 {
-            let gpos = unsafe { std::slice::from_raw_parts(gpos_ptr, gpos_len) };
-            Self::extract_kern_lookups(gpos)
+        let gpos = Self::load_table(ft, *b"GPOS");
+        let gpos_kern_lookups = if gpos.len() > 10 {
+            Self::extract_kern_lookups(&gpos)
         } else {
             Vec::new()
         };
+        let hhea = Self::load_table(ft, *b"hhea");
+        let hmtx = Self::load_table(ft, *b"hmtx");
+        let nhm = if hhea.len() >= 36 {
+            (be_u16(&hhea, 34) as usize).min(hmtx.len() / 4)
+        } else {
+            0
+        };
+        let adv_units: Vec<u16> = (0..nhm).map(|i| be_u16(&hmtx, i * 4)).collect();
+        let mut ascii_gid = [0u16; 128];
+        for (cp, slot) in ascii_gid.iter_mut().enumerate() {
+            *slot = (unsafe { br_ft_glyph_id(ft, cp as u32) }) as u16;
+        }
+        let has_legacy_kern = gpos_kern_lookups.is_empty() && has_kern != 0;
         Some(Self {
             ft,
-            gpos_ptr,
-            gpos_len,
+            gpos,
             gpos_kern_lookups,
+            adv_units,
+            ascii_gid,
+            has_legacy_kern,
             upm: upm.max(1) as f32,
             ascent: asc as f32,
         })
@@ -122,13 +142,20 @@ impl FontFace {
 
     #[inline]
     pub fn glyph_id(&self, ch: char) -> u16 {
-        (unsafe { br_ft_glyph_id(self.ft, ch as u32) }) as u16
+        let cp = ch as u32;
+        if cp < 128 {
+            self.ascii_gid[cp as usize]
+        } else {
+            (unsafe { br_ft_glyph_id(self.ft, cp) }) as u16
+        }
     }
 
     #[inline]
     pub fn h_advance_px(&self, gid: u16, px_size: f32) -> f32 {
-        let s26 = (px_size * 64.0).round().max(64.0) as u32;
-        unsafe { br_ft_advance_f(self.ft, gid as u32, s26) }
+        match self.adv_units.last() {
+            Some(&last) => self.adv_units.get(gid as usize).copied().unwrap_or(last) as f32 * (px_size / self.upm),
+            None => px_size * 0.5,
+        }
     }
 
     fn bsearch_range(d: &[u8], base: usize, cnt: usize, stride: usize, key: u16, is_range: bool) -> Option<(usize, usize)> {
@@ -272,22 +299,21 @@ impl FontFace {
 
     /// Exact OpenType GPOS PairPos (Format 1 & Format 2 class kerning) + FreeType legacy `kern`.
     pub fn pair_kern_px(&self, left: u16, right: u16, px_size: f32) -> f32 {
-        let scale = px_size / self.upm;
-        if !self.gpos_ptr.is_null() && !self.gpos_kern_lookups.is_empty() {
-            let d = unsafe { std::slice::from_raw_parts(self.gpos_ptr, self.gpos_len) };
-            let total = Self::eval_gpos_kern(d, &self.gpos_kern_lookups, left, right);
-            if total != 0 {
-                return total as f32 * scale;
-            }
+        if !self.gpos_kern_lookups.is_empty() {
+            let total = Self::eval_gpos_kern(&self.gpos, &self.gpos_kern_lookups, left, right);
+            return total as f32 * (px_size / self.upm);
         }
-        let s26 = (px_size * 64.0).round().max(64.0) as u32;
-        unsafe { br_ft_legacy_kern_f(self.ft, left as u32, right as u32, s26) }
+        if self.has_legacy_kern {
+            let s26 = (px_size * 64.0).round().max(64.0) as u32;
+            return unsafe { br_ft_legacy_kern_f(self.ft, left as u32, right as u32, s26) };
+        }
+        0.0
     }
 }
 
 impl Drop for FontFace {
     fn drop(&mut self) {
-        unsafe { br_ft_close_face(self.ft, self.gpos_ptr) };
+        unsafe { br_ft_close_face(self.ft) };
     }
 }
 
@@ -392,11 +418,12 @@ impl FontStack {
         Ok(Self {
             sans,
             fallback,
-            slots: vec![GlyphSlot::default(); 1024],
+            slots: vec![GlyphSlot::default(); 4096],
             alpha_arena: Vec::with_capacity(64 * 1024),
         })
     }
 
+    #[inline]
     pub fn resolve(&self, ch: char) -> (u8, &FontFace, u16) {
         let gid = self.sans.glyph_id(ch);
         if gid != 0 {
@@ -411,27 +438,57 @@ impl FontStack {
         (0, &self.sans, 0)
     }
 
+    #[inline]
+    pub fn char_step_px(&self, px_size: f32, prev: Option<char>, ch: char) -> f32 {
+        let (fid, f, gid) = self.resolve(ch);
+        let kern = match prev {
+            Some(pch) => {
+                let (pfid, _, pg) = self.resolve(pch);
+                if pfid == fid { f.pair_kern_px(pg, gid, px_size) } else { 0.0 }
+            }
+            None => 0.0,
+        };
+        kern + f.h_advance_px(gid, px_size)
+    }
+
     pub fn measure_px(&self, px_size: f32, s: &str) -> f32 {
         let mut w = 0.0f32;
-        let mut prev: Option<(u8, u16)> = None;
+        let mut prev = None;
         for ch in s.chars() {
-            let (fid, f, gid) = self.resolve(ch);
-            if let Some((pfid, pg)) = prev
-                && pfid == fid
-            {
-                w += f.pair_kern_px(pg, gid, px_size);
-            }
-            w += f.h_advance_px(gid, px_size);
-            prev = Some((fid, gid));
+            w += self.char_step_px(px_size, prev, ch);
+            prev = Some(ch);
         }
         w
+    }
+
+    /// Smallest byte offset `i` in `s` such that `&s[i..]` fits within `max_w` ($O(\text{visible chars})$, exact kerning).
+    pub fn fit_tail_start(&self, px_size: f32, s: &str, max_w: f32) -> usize {
+        let mut start = s.len();
+        let mut w = 0.0f32;
+        let mut right: Option<(u8, u16)> = None;
+        for (i, ch) in s.char_indices().rev() {
+            let (fid, f, gid) = self.resolve(ch);
+            let mut dw = f.h_advance_px(gid, px_size);
+            if let Some((rfid, rg)) = right
+                && rfid == fid
+            {
+                dw += f.pair_kern_px(gid, rg, px_size);
+            }
+            if w + dw > max_w {
+                break;
+            }
+            w += dw;
+            start = i;
+            right = Some((fid, gid));
+        }
+        start
     }
 
     pub fn get_cached(&mut self, ch: char, px_size: f32, sub_bin: u8) -> (GlyphSlot, &[u8]) {
         let sb = sub_bin & 3;
         let s26 = (px_size * 64.0).round().max(64.0) as u32;
         let key = ((sb as u64) << 56) | ((s26 as u64) << 32) | (ch as u32 as u64);
-        let idx = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as usize;
+        let idx = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 52) as usize;
 
         if self.slots[idx].key == key && key != 0 {
             let sl = self.slots[idx];

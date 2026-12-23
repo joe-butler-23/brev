@@ -514,32 +514,29 @@ static int ensure_ft(void) {
     return 1;
 }
 
-void *br_ft_open_face(const char *path, int32_t *upm_out, int32_t *asc_out, uint8_t **gpos_out, size_t *gpos_len_out) {
-    *gpos_out = NULL;
-    *gpos_len_out = 0;
+void *br_ft_open_face(const char *path, int32_t *upm_out, int32_t *asc_out, int32_t *has_kern_out) {
+    *has_kern_out = 0;
     if (!ensure_ft()) return NULL;
     FT_Face face = NULL;
     if (g_ft.New_Face(g_ft.lib, path, 0, &face) != 0 || !face) return NULL;
     *upm_out = face->units_per_EM > 0 ? (int32_t)face->units_per_EM : 1000;
     *asc_out = (int32_t)face->ascender;
-
-    FT_ULong len = 0;
-    if (g_ft.Load_Sfnt_Table(face, FT_MAKE_TAG('G', 'P', 'O', 'S'), 0, NULL, &len) == 0 && len > 10 && len < (4u << 20)) {
-        uint8_t *buf = (uint8_t *)malloc((size_t)len);
-        if (buf) {
-            if (g_ft.Load_Sfnt_Table(face, FT_MAKE_TAG('G', 'P', 'O', 'S'), 0, buf, &len) == 0) {
-                *gpos_out = buf;
-                *gpos_len_out = (size_t)len;
-            } else {
-                free(buf);
-            }
-        }
-    }
+    *has_kern_out = FT_HAS_KERNING(face) ? 1 : 0;
     return (void *)face;
 }
 
-void br_ft_close_face(void *f, uint8_t *gpos_buf) {
-    if (gpos_buf) free(gpos_buf);
+size_t br_ft_sfnt_table(void *f, uint32_t tag, uint8_t *out, size_t cap) {
+    if (!f) return 0;
+    FT_ULong len = 0;
+    if (g_ft.Load_Sfnt_Table((FT_Face)f, (FT_ULong)tag, 0, NULL, &len) != 0 || len == 0 || len > (4u << 20)) {
+        return 0;
+    }
+    if (!out) return (size_t)len;
+    if (cap < (size_t)len) return 0;
+    return g_ft.Load_Sfnt_Table((FT_Face)f, (FT_ULong)tag, 0, out, &len) == 0 ? (size_t)len : 0;
+}
+
+void br_ft_close_face(void *f) {
     if (f && g_ft.ready > 0) g_ft.Done_Face((FT_Face)f);
 }
 
@@ -556,15 +553,6 @@ static void set_ft_px(FT_Face face, uint32_t size_26_6) {
     req.horiResolution = 0;
     req.vertResolution = 0;
     g_ft.Request_Size(face, &req);
-}
-
-float br_ft_advance_f(void *f, uint32_t gid, uint32_t size_26_6) {
-    if (!f) return 0.0f;
-    FT_Face face = (FT_Face)f;
-    set_ft_px(face, size_26_6);
-    g_ft.Set_Transform(face, NULL, NULL);
-    if (g_ft.Load_Glyph(face, (FT_UInt)gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) != 0) return 0.0f;
-    return (float)face->glyph->linearHoriAdvance / 65536.0f;
 }
 
 float br_ft_legacy_kern_f(void *f, uint32_t left_gid, uint32_t right_gid, uint32_t size_26_6) {

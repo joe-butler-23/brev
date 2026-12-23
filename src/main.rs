@@ -237,10 +237,7 @@ impl<'a> Canvas<'a> {
     ) {
         let pxs = px_size * self.scale;
         let cap_px = (max_w - 6.0).max(20.0) * self.scale;
-        let mut view_start = 0usize;
-        while view_start < ta.cursor && fonts.measure_px(pxs, &ta.text[view_start..ta.cursor]) > cap_px {
-            view_start += ta.text[view_start..].chars().next().map_or(1, char::len_utf8);
-        }
+        let view_start = fonts.fit_tail_start(pxs, &ta.text[..ta.cursor], cap_px);
         if active && let Some((sa, sb)) = ta.selection() {
             let a = sa.max(view_start);
             if sb > a {
@@ -275,7 +272,7 @@ impl<'a> Canvas<'a> {
     ) {
         let pxs = BODY_FONT_PX * self.scale;
         let wrap_w = w - 6.0;
-        let lines = wrap_lines(&ta.text, wrap_w, |s| fonts.measure_px(pxs, s) / self.scale);
+        let lines = wrap_lines(&ta.text, wrap_w, |prev, ch| fonts.char_step_px(pxs, prev, ch) / self.scale);
         let sel = if active { ta.selection() } else { None };
         let (cur_r, _) = cursor_to_rc(&ta.text, &lines, ta.cursor);
 
@@ -399,6 +396,7 @@ struct Engine {
     open_t0: Option<Instant>,
     bench_mode: bool,
     should_quit: bool,
+    dirty_frame: bool,
     repeat_fd: i32,
     held_repeat: Option<KeyPress>,
 }
@@ -657,6 +655,7 @@ impl Engine {
 
     fn close_popup(&mut self, action: PostCloseAction) {
         self.stop_repeat();
+        self.dirty_frame = false;
         self.reveal_secret = false;
         self.focus = Focus::Search;
         self.draft.dirty = false;
@@ -685,11 +684,18 @@ impl Engine {
         }
     }
 
+    fn flush_render(&mut self) {
+        if self.dirty_frame {
+            self.dirty_frame = false;
+            self.render_overlay();
+        }
+    }
+
     fn launch_external_editor(&mut self) {
         let Some(target) = self.source.external_edit_target() else {
             self.notice = "PTT backend: press Tab to edit inline, or run ptt search <id>".into();
             self.notice_is_err = false;
-            self.render_overlay();
+            self.dirty_frame = true;
             return;
         };
         if let Some(p) = target.parent() {
@@ -896,6 +902,7 @@ impl Engine {
     }
 
     fn handle_overlay_key(&mut self, kp: KeyPress) {
+        let had_notice = !self.notice.is_empty();
         self.notice.clear();
         self.notice_is_err = false;
         let sym = kp.sym;
@@ -906,12 +913,12 @@ impl Engine {
         }
         if kp.alt() && (sym == b'n' as u32 || sym == b'N' as u32) {
             self.start_new_prompt();
-            self.render_overlay();
+            self.dirty_frame = true;
             return;
         }
         if kp.alt() && (sym == b'r' as u32 || sym == b'R' as u32) {
             self.reveal_secret = !self.reveal_secret;
-            self.render_overlay();
+            self.dirty_frame = true;
             return;
         }
 
@@ -938,7 +945,7 @@ impl Engine {
                             Focus::Body
                         };
                     }
-                    self.render_overlay();
+                    self.dirty_frame = true;
                     return;
                 }
                 if kp.alt() && (sym == b'd' as u32 || sym == b'D' as u32) {
@@ -961,7 +968,7 @@ impl Engine {
                             self.notice = "Read-only entry cannot be deleted here".into();
                             self.notice_is_err = true;
                         }
-                        self.render_overlay();
+                        self.dirty_frame = true;
                     }
                     return;
                 }
@@ -970,7 +977,7 @@ impl Engine {
                         if self.cat.entries[hit.idx].is_secret() {
                             self.notice = "Refused: secrets never touch clipboard — press Enter to type directly".into();
                             self.notice_is_err = true;
-                            self.render_overlay();
+                            self.dirty_frame = true;
                         } else {
                             self.close_popup(PostCloseAction::Copy(hit.idx));
                         }
@@ -982,7 +989,7 @@ impl Engine {
                         self.close_popup(PostCloseAction::Expand(hit.idx));
                     } else {
                         self.start_new_prompt();
-                        self.render_overlay();
+                        self.dirty_frame = true;
                     }
                     return;
                 }
@@ -993,7 +1000,9 @@ impl Engine {
                             self.scroll = self.sel + 1 - VISIBLE_ROWS;
                         }
                         self.sync_draft_from_selection();
-                        self.render_overlay();
+                        self.dirty_frame = true;
+                    } else if had_notice {
+                        self.dirty_frame = true;
                     }
                     return;
                 }
@@ -1004,16 +1013,19 @@ impl Engine {
                             self.scroll = self.sel;
                         }
                         self.sync_draft_from_selection();
-                        self.render_overlay();
+                        self.dirty_frame = true;
+                    } else if had_notice {
+                        self.dirty_frame = true;
                     }
                     return;
                 }
                 match self.query.handle_key_single(&kp, &mut self.wl, true) {
                     EditEffect::TextChanged => {
                         self.refilter();
-                        self.render_overlay();
+                        self.dirty_frame = true;
                     }
-                    EditEffect::CursorMoved => self.render_overlay(),
+                    EditEffect::CursorMoved => self.dirty_frame = true,
+                    EditEffect::Unchanged if had_notice => self.dirty_frame = true,
                     EditEffect::Unchanged => {}
                 }
             }
@@ -1021,14 +1033,14 @@ impl Engine {
                 if sym == XKB_KEY_ESCAPE {
                     self.focus = Focus::Search;
                     self.sync_draft_from_selection();
-                    self.render_overlay();
+                    self.dirty_frame = true;
                     return;
                 }
                 let save_now = (kp.ctrl() && (sym == b's' as u32 || sym == b'S' as u32 || sym == XKB_KEY_RETURN))
                     || (kp.alt() && sym == XKB_KEY_RETURN);
                 if save_now {
                     self.save_draft();
-                    self.render_overlay();
+                    self.dirty_frame = true;
                     return;
                 }
                 if sym == XKB_KEY_TAB || sym == XKB_KEY_ISO_LEFT_TAB {
@@ -1042,7 +1054,7 @@ impl Engine {
                         (Focus::Tags, true) => Focus::Triggers,
                         (Focus::Search, _) => Focus::Body,
                     };
-                    self.render_overlay();
+                    self.dirty_frame = true;
                     return;
                 }
                 if self.focus != Focus::Body
@@ -1055,7 +1067,7 @@ impl Engine {
                         Focus::Tags => Focus::Body,
                         _ => Focus::Body,
                     };
-                    self.render_overlay();
+                    self.dirty_frame = true;
                     return;
                 }
                 let eff = match self.focus {
@@ -1063,11 +1075,8 @@ impl Engine {
                         let fonts = self.fonts.as_deref();
                         let scale = self.wl.scale() as f32;
                         let pxs = BODY_FONT_PX * scale;
-                        self.draft.body.handle_key(&kp, BODY_W - 6.0, BODY_VIS_ROWS, &mut self.wl, |s| {
-                            fonts.map_or_else(
-                                || s.chars().count() as f32 * 8.0,
-                                |fs| fs.measure_px(pxs, s) / scale,
-                            )
+                        self.draft.body.handle_key(&kp, BODY_W - 6.0, BODY_VIS_ROWS, &mut self.wl, |prev, ch| {
+                            fonts.map_or(8.0, |fs| fs.char_step_px(pxs, prev, ch) / scale)
                         })
                     }
                     Focus::Triggers => self.draft.triggers.handle_key_single(&kp, &mut self.wl, true),
@@ -1077,9 +1086,10 @@ impl Engine {
                 match eff {
                     EditEffect::TextChanged => {
                         self.draft.dirty = true;
-                        self.render_overlay();
+                        self.dirty_frame = true;
                     }
-                    EditEffect::CursorMoved => self.render_overlay(),
+                    EditEffect::CursorMoved => self.dirty_frame = true,
+                    EditEffect::Unchanged if had_notice => self.dirty_frame = true,
                     EditEffect::Unchanged => {}
                 }
             }
@@ -1198,7 +1208,7 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
     eng.wl.pump_nonblocking()?;
     while let Some(ev) = eng.wl.pop_event() {
         match ev {
-            WlEvent::Configured => eng.render_overlay(),
+            WlEvent::Configured => eng.dirty_frame = true,
             WlEvent::Closed => eng.close_popup(PostCloseAction::None),
             WlEvent::Leave => eng.stop_repeat(),
             WlEvent::SessionLocked => {
@@ -1332,6 +1342,7 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
         open_t0: None,
         bench_mode,
         should_quit: false,
+        dirty_frame: false,
         repeat_fd,
         held_repeat: None,
     };
@@ -1348,6 +1359,7 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
     let mut tags = [0u64; 32];
     while !eng.should_quit {
         drain_wayland(&mut eng)?;
+        eng.flush_render();
         if eng.should_quit {
             break;
         }
@@ -1421,7 +1433,7 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
                             // Discard self-generated IN_CLOSE_WRITE events (e.g. SQLite WAL read-only open/close).
                             let _ = unsafe { br_inotify_drain_cfg(ino_cfg) };
                             if eng.wl.overlay_open() {
-                                eng.render_overlay();
+                                eng.dirty_frame = true;
                             }
                         }
                     }
@@ -1705,7 +1717,7 @@ mod tests {
         ];
         for text in samples {
             for cols in [1usize, 2, 4, 7, 13, 40] {
-                let lines = wrap_lines(text, cols as f32, |s| s.chars().count() as f32);
+                let lines = wrap_lines(text, cols as f32, |_, _| 1.0);
                 assert!(!lines.is_empty());
                 for (i, lr) in lines.iter().enumerate() {
                     assert!(text.is_char_boundary(lr.start) && text.is_char_boundary(lr.end));
@@ -1725,6 +1737,48 @@ mod tests {
                     assert_eq!(back, bi, "bijection broken at byte {bi} for {text:?} cols={cols}: rc=({r},{c})");
                 }
             }
+        }
+
+        // Complexity invariant: wrap_lines and rx_to_cursor must stay strictly O(N), never O(L^2).
+        let long = "The quick brown fox jumps over the lazy dog and evaluates proportional kerning. ".repeat(14);
+        let mut wrap_steps = 0usize;
+        let lines = wrap_lines(&long, 456.0, |_, _| {
+            wrap_steps += 1;
+            7.2
+        });
+        assert!(lines.len() > 10);
+        assert!(
+            wrap_steps <= long.chars().count() * 2,
+            "wrap_lines regressed super-linearly: {wrap_steps} steps for {} chars",
+            long.chars().count()
+        );
+        let mut rx_steps = 0usize;
+        let _ = textarea::rx_to_cursor(&long, &lines, 0, 200.0, |_, _| {
+            rx_steps += 1;
+            7.2
+        });
+        assert!(rx_steps <= long[lines[0].clone()].chars().count());
+        let mut inf_steps = 0usize;
+        let _ = textarea::rx_to_cursor(&long, &lines, 0, f32::INFINITY, |_, _| {
+            inf_steps += 1;
+            7.2
+        });
+        assert_eq!(inf_steps, 0, "End/INFINITY cursor lookup must not measure glyphs");
+
+        // Real system font fidelity: hmtx+GPOS wrap + fit_tail_start on a 909+ char prompt must be sub-millisecond.
+        if let Ok(fs) = FontStack::load_system() {
+            let t0 = Instant::now();
+            let flines = wrap_lines(&long, 456.0, |p, c| fs.char_step_px(14.0, p, c));
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(flines.len() > 10);
+            assert!(elapsed_ms < 5.0, "real font wrap_lines took {elapsed_ms:.3} ms (expected < 5 ms)");
+            let tail_i = fs.fit_tail_start(14.0, &long, 120.0);
+            assert!(fs.measure_px(14.0, &long[tail_i..]) <= 120.001);
+            if tail_i > 0 {
+                let prev_i = long[..tail_i].char_indices().next_back().unwrap().0;
+                assert!(fs.measure_px(14.0, &long[prev_i..]) > 120.0);
+            }
+            eprintln!("REAL_FONT_WRAP_1092_CHARS_MS={elapsed_ms:.4}");
         }
     }
 
