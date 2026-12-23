@@ -693,7 +693,7 @@ impl SopsSecretSource {
             Ok(v) => files.push(PathBuf::from(v)),
             Err(_) => {
                 if scan_dir.is_none() {
-                    files.push(PathBuf::from("/run/secrets/rendered/espanso_matches.yml"));
+                    files.push(PathBuf::from("/run/secrets/rendered/brev_secrets.yml"));
                 }
             }
         }

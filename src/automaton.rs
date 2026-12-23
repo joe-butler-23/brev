@@ -74,7 +74,7 @@ enum StreamPhase {
     Staged(FireAction),
 }
 
-/// Exact match to Espanso's 22 default `word_separators` (`resolve.rs:227-254`).
+/// Default 22 word-boundary separators.
 #[inline]
 pub fn is_word_sep(ch: char) -> bool {
     ch.is_whitespace()
