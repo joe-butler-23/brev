@@ -140,7 +140,6 @@ pub struct Entry {
     pub secret_ordinal: u16,
     pub flags: u8,
     pub disp_trig: Span,
-    pub disp_tags: Span,
     pub summary: Span,
     pub body: Span,
     pub sig: u64,
@@ -329,19 +328,6 @@ impl Catalog {
                 let sp = cat.push_str(t);
                 cat.tags.push(sp);
             }
-            let disp_tags = if clean_tags.is_empty() {
-                Span::default()
-            } else {
-                let mut s = String::new();
-                for (i, t) in clean_tags.iter().enumerate() {
-                    if i > 0 {
-                        s.push(' ');
-                    }
-                    s.push('#');
-                    s.push_str(t);
-                }
-                cat.push_str(&s)
-            };
 
             let var_start = u32::try_from(cat.vars.len()).expect("too many vars");
             let var_count = u16::try_from(rec.date_vars.len()).unwrap_or(u16::MAX);
@@ -396,7 +382,6 @@ impl Catalog {
                 secret_ordinal: sec_ord,
                 flags,
                 disp_trig,
-                disp_tags,
                 summary,
                 body,
                 sig,

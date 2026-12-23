@@ -12,16 +12,15 @@ pub enum EditEffect {
     TextChanged,
 }
 
-/// Lossless soft-wrap of `text` into visual lines of at most `cols` characters (`cols >= 1`).
+/// Lossless soft-wrap of `text` into visual lines whose measured width fits within `max_w` (with at least 1 char/line).
 ///
 /// Invariants:
 /// - Every returned `Range<usize>` lies on UTF-8 char boundaries and contains no `'\n'`.
-/// - Every visual line has `<= cols` chars.
 /// - Adjacent visual lines within a paragraph satisfy `lines[r].end == lines[r + 1].start`.
 /// - Adjacent visual lines across a `'\n'` satisfy `lines[r].end + 1 == lines[r + 1].start`.
 /// - `cursor_to_rc` and `rc_to_cursor` form an exact bijection over all char boundaries `0..=text.len()`.
-pub fn wrap_cols(text: &str, cols: usize) -> Vec<Range<usize>> {
-    let cols = cols.max(1);
+pub fn wrap_lines(text: &str, max_w: f32, mut width_of: impl FnMut(&str) -> f32) -> Vec<Range<usize>> {
+    let max_w = max_w.max(1.0);
     let mut lines = Vec::new();
     let mut para_start = 0usize;
     let bytes = text.as_bytes();
@@ -37,30 +36,34 @@ pub fn wrap_cols(text: &str, cols: usize) -> Vec<Range<usize>> {
             lines.push(line_start..para_end);
         } else {
             while line_start < para_end {
-                let mut count = 0usize;
-                let mut end_at_cols = line_start;
+                let mut fit_end = line_start;
                 let mut last_break: Option<usize> = None;
+                let mut overflowed = false;
 
                 for (rel, ch) in text[line_start..para_end].char_indices() {
                     let next_pos = line_start + rel + ch.len_utf8();
-                    count += 1;
+                    let w = width_of(&text[line_start..next_pos]);
+                    if w > max_w && fit_end > line_start {
+                        overflowed = true;
+                        break;
+                    }
+                    fit_end = next_pos;
                     if ch.is_whitespace() {
                         last_break = Some(next_pos);
                     }
-                    if count == cols {
-                        end_at_cols = next_pos;
+                    if w > max_w {
+                        overflowed = next_pos < para_end;
                         break;
                     }
-                    end_at_cols = next_pos;
                 }
 
-                if end_at_cols == para_end {
+                if !overflowed || fit_end == para_end {
                     lines.push(line_start..para_end);
                     break;
                 }
                 let cut = match last_break {
-                    Some(brk) if brk > line_start && brk <= end_at_cols => brk,
-                    _ => end_at_cols,
+                    Some(brk) if brk > line_start && brk <= fit_end => brk,
+                    _ => fit_end,
                 };
                 lines.push(line_start..cut);
                 line_start = cut;
@@ -99,6 +102,7 @@ pub fn cursor_to_rc(text: &str, lines: &[Range<usize>], cursor: usize) -> (usize
 }
 
 /// Exact inverse of `cursor_to_rc`: maps `(vis_row, vis_col)` to a valid UTF-8 byte offset.
+#[allow(dead_code)]
 pub fn rc_to_cursor(text: &str, lines: &[Range<usize>], row: usize, col: usize) -> usize {
     if lines.is_empty() {
         return 0;
@@ -113,8 +117,6 @@ pub fn rc_to_cursor(text: &str, lines: &[Range<usize>], row: usize, col: usize) 
         }
         byte_off += ch.len_utf8();
     }
-    // At end of a soft-wrapped line, clamp to the last char boundary strictly before the seam
-    // so `Up`/`Down` never accidentally jumps onto `(r + 1, 0)`.
     if let Some(next) = lines.get(r + 1)
         && next.start == lr.end
         && col > 0
@@ -126,13 +128,58 @@ pub fn rc_to_cursor(text: &str, lines: &[Range<usize>], row: usize, col: usize) 
     lr.end
 }
 
+/// Maps `(vis_row, target_x_px)` in proportional text to the closest valid UTF-8 byte offset on `row`.
+pub fn rx_to_cursor(
+    text: &str,
+    lines: &[Range<usize>],
+    row: usize,
+    target_x: f32,
+    mut width_of: impl FnMut(&str) -> f32,
+) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    let r = row.min(lines.len() - 1);
+    let lr = &lines[r];
+    let slice = &text[lr.start..lr.end];
+    let is_soft_wrap = lines.get(r + 1).is_some_and(|next| next.start == lr.end);
+
+    let mut best_off = lr.start;
+    let mut best_dist = target_x.abs();
+    let mut last_valid = lr.start;
+
+    for (rel, ch) in slice.char_indices() {
+        let off = lr.start + rel;
+        let next_off = off + ch.len_utf8();
+        last_valid = off;
+        let x = width_of(&text[lr.start..off]);
+        let d = (x - target_x).abs();
+        if d < best_dist {
+            best_dist = d;
+            best_off = off;
+        }
+        if !is_soft_wrap || next_off < lr.end {
+            let nx = width_of(&text[lr.start..next_off]);
+            let nd = (nx - target_x).abs();
+            if nd < best_dist {
+                best_dist = nd;
+                best_off = next_off;
+            }
+        }
+    }
+    if target_x.is_infinite() && target_x.is_sign_positive() {
+        return if is_soft_wrap && lr.end > lr.start { last_valid } else { lr.end };
+    }
+    best_off
+}
+
 #[derive(Default, Clone)]
 pub struct TextArea {
     pub text: String,
     pub cursor: usize,
     pub sel_anchor: Option<usize>,
     pub scroll_row: usize,
-    pub preferred_col: Option<usize>,
+    pub preferred_x: Option<f32>,
 }
 
 impl TextArea {
@@ -142,7 +189,7 @@ impl TextArea {
         self.cursor = self.text.len();
         self.sel_anchor = None;
         self.scroll_row = 0;
-        self.preferred_col = None;
+        self.preferred_x = None;
     }
 
     pub fn clear(&mut self) {
@@ -150,7 +197,7 @@ impl TextArea {
         self.cursor = 0;
         self.sel_anchor = None;
         self.scroll_row = 0;
-        self.preferred_col = None;
+        self.preferred_x = None;
     }
 
     pub fn selection(&self) -> Option<(usize, usize)> {
@@ -166,7 +213,7 @@ impl TextArea {
             self.text.replace_range(a..b, "");
             self.cursor = a;
             self.sel_anchor = None;
-            self.preferred_col = None;
+            self.preferred_x = None;
             return true;
         }
         self.sel_anchor = None;
@@ -192,12 +239,17 @@ impl TextArea {
         };
         self.text.insert_str(self.cursor, &clean);
         self.cursor += clean.len();
-        self.preferred_col = None;
+        self.preferred_x = None;
     }
 
-    pub fn ensure_cursor_visible(&mut self, cols: usize, vis_rows: usize) {
+    pub fn ensure_cursor_visible(
+        &mut self,
+        max_w: f32,
+        vis_rows: usize,
+        width_of: impl FnMut(&str) -> f32,
+    ) {
         let vis_rows = vis_rows.max(1);
-        let lines = wrap_cols(&self.text, cols);
+        let lines = wrap_lines(&self.text, max_w, width_of);
         let (row, _) = cursor_to_rc(&self.text, &lines, self.cursor);
         if row < self.scroll_row {
             self.scroll_row = row;
@@ -213,9 +265,10 @@ impl TextArea {
     pub fn handle_key(
         &mut self,
         kp: &KeyPress,
-        cols: usize,
+        max_w: f32,
         vis_rows: usize,
         wl: &mut WaylandEngine,
+        mut width_of: impl FnMut(&str) -> f32,
     ) -> EditEffect {
         let sym = kp.sym;
         let shift = kp.shift();
@@ -223,8 +276,8 @@ impl TextArea {
         if kp.ctrl() && (sym == b'a' as u32 || sym == b'A' as u32) {
             self.sel_anchor = Some(0);
             self.cursor = self.text.len();
-            self.preferred_col = None;
-            self.ensure_cursor_visible(cols, vis_rows);
+            self.preferred_x = None;
+            self.ensure_cursor_visible(max_w, vis_rows, width_of);
             return EditEffect::CursorMoved;
         }
         if kp.ctrl() && (sym == b'c' as u32 || sym == b'C' as u32) {
@@ -242,7 +295,7 @@ impl TextArea {
             if let Some((a, b)) = self.selection() {
                 wl.set_clipboard(self.text.as_bytes()[a..b].to_vec());
                 self.delete_selection();
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::TextChanged;
             }
             return EditEffect::Unchanged;
@@ -251,14 +304,14 @@ impl TextArea {
             if let Some(clip) = wl.read_clipboard() {
                 let s = String::from_utf8_lossy(&clip);
                 self.insert_str(&s);
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::TextChanged;
             }
             return EditEffect::Unchanged;
         }
         if kp.ctrl() && sym == b'w' as u32 {
             if self.delete_selection() {
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::TextChanged;
             }
             if self.cursor == 0 {
@@ -270,21 +323,21 @@ impl TextArea {
                 .map_or(0, |i| if trimmed.as_bytes()[i].is_ascii_whitespace() { i + 1 } else { i });
             self.text.replace_range(cut..self.cursor, "");
             self.cursor = cut;
-            self.preferred_col = None;
-            self.ensure_cursor_visible(cols, vis_rows);
+            self.preferred_x = None;
+            self.ensure_cursor_visible(max_w, vis_rows, width_of);
             return EditEffect::TextChanged;
         }
         if kp.ctrl() && sym == b'u' as u32 {
             if self.delete_selection() {
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::TextChanged;
             }
             let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
             if line_start < self.cursor {
                 self.text.replace_range(line_start..self.cursor, "");
                 self.cursor = line_start;
-                self.preferred_col = None;
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.preferred_x = None;
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::TextChanged;
             }
             return EditEffect::Unchanged;
@@ -294,8 +347,8 @@ impl TextArea {
             if !shift && let Some((a, _)) = self.selection() {
                 self.cursor = a;
                 self.sel_anchor = None;
-                self.preferred_col = None;
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.preferred_x = None;
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::CursorMoved;
             }
             self.update_anchor(shift);
@@ -303,8 +356,8 @@ impl TextArea {
                 && let Some((prev_i, _)) = self.text[..self.cursor].char_indices().next_back()
             {
                 self.cursor = prev_i;
-                self.preferred_col = None;
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.preferred_x = None;
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::CursorMoved;
             }
             return EditEffect::Unchanged;
@@ -313,8 +366,8 @@ impl TextArea {
             if !shift && let Some((_, b)) = self.selection() {
                 self.cursor = b;
                 self.sel_anchor = None;
-                self.preferred_col = None;
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.preferred_x = None;
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::CursorMoved;
             }
             self.update_anchor(shift);
@@ -322,17 +375,18 @@ impl TextArea {
                 && let Some(ch) = self.text[self.cursor..].chars().next()
             {
                 self.cursor += ch.len_utf8();
-                self.preferred_col = None;
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.preferred_x = None;
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::CursorMoved;
             }
             return EditEffect::Unchanged;
         }
         if sym == XKB_KEY_UP || sym == XKB_KEY_DOWN || sym == XKB_KEY_PAGE_UP || sym == XKB_KEY_PAGE_DOWN {
             self.update_anchor(shift);
-            let lines = wrap_cols(&self.text, cols);
-            let (cur_r, cur_c) = cursor_to_rc(&self.text, &lines, self.cursor);
-            let target_c = *self.preferred_col.get_or_insert(cur_c);
+            let lines = wrap_lines(&self.text, max_w, &mut width_of);
+            let (cur_r, _) = cursor_to_rc(&self.text, &lines, self.cursor);
+            let cur_x = width_of(&self.text[lines[cur_r].start..self.cursor]);
+            let target_x = *self.preferred_x.get_or_insert(cur_x);
             let step = if sym == XKB_KEY_PAGE_UP || sym == XKB_KEY_PAGE_DOWN {
                 vis_rows.max(1)
             } else {
@@ -343,35 +397,35 @@ impl TextArea {
             } else {
                 (cur_r + step).min(lines.len().saturating_sub(1))
             };
-            let next_cur = rc_to_cursor(&self.text, &lines, next_r, target_c);
+            let next_cur = rx_to_cursor(&self.text, &lines, next_r, target_x, &mut width_of);
             if next_cur != self.cursor || next_r != cur_r {
                 self.cursor = next_cur;
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::CursorMoved;
             }
             return EditEffect::Unchanged;
         }
         if sym == XKB_KEY_HOME {
             self.update_anchor(shift);
-            let lines = wrap_cols(&self.text, cols);
+            let lines = wrap_lines(&self.text, max_w, &mut width_of);
             let (r, _) = cursor_to_rc(&self.text, &lines, self.cursor);
             self.cursor = lines[r].start;
-            self.preferred_col = None;
-            self.ensure_cursor_visible(cols, vis_rows);
+            self.preferred_x = None;
+            self.ensure_cursor_visible(max_w, vis_rows, width_of);
             return EditEffect::CursorMoved;
         }
         if sym == XKB_KEY_END || (kp.ctrl() && sym == b'e' as u32) {
             self.update_anchor(shift);
-            let lines = wrap_cols(&self.text, cols);
+            let lines = wrap_lines(&self.text, max_w, &mut width_of);
             let (r, _) = cursor_to_rc(&self.text, &lines, self.cursor);
-            self.cursor = rc_to_cursor(&self.text, &lines, r, usize::MAX);
-            self.preferred_col = None;
-            self.ensure_cursor_visible(cols, vis_rows);
+            self.cursor = rx_to_cursor(&self.text, &lines, r, f32::INFINITY, &mut width_of);
+            self.preferred_x = None;
+            self.ensure_cursor_visible(max_w, vis_rows, width_of);
             return EditEffect::CursorMoved;
         }
         if sym == XKB_KEY_BACKSPACE {
             if self.delete_selection() {
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::TextChanged;
             }
             if self.cursor > 0
@@ -379,36 +433,36 @@ impl TextArea {
             {
                 self.text.replace_range(prev_i..self.cursor, "");
                 self.cursor = prev_i;
-                self.preferred_col = None;
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.preferred_x = None;
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::TextChanged;
             }
             return EditEffect::Unchanged;
         }
         if sym == XKB_KEY_DELETE {
             if self.delete_selection() {
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::TextChanged;
             }
             if self.cursor < self.text.len()
                 && let Some(ch) = self.text[self.cursor..].chars().next()
             {
                 self.text.replace_range(self.cursor..self.cursor + ch.len_utf8(), "");
-                self.preferred_col = None;
-                self.ensure_cursor_visible(cols, vis_rows);
+                self.preferred_x = None;
+                self.ensure_cursor_visible(max_w, vis_rows, width_of);
                 return EditEffect::TextChanged;
             }
             return EditEffect::Unchanged;
         }
         if !kp.ctrl() && !kp.alt() && !kp.logo() && (sym == XKB_KEY_RETURN || sym == XKB_KEY_KP_ENTER) {
             self.insert_str("\n");
-            self.ensure_cursor_visible(cols, vis_rows);
+            self.ensure_cursor_visible(max_w, vis_rows, width_of);
             return EditEffect::TextChanged;
         }
         let txt = kp.text();
         if !kp.ctrl() && !kp.alt() && !kp.logo() && !txt.is_empty() && txt.chars().all(|c| !c.is_control()) {
             self.insert_str(txt);
-            self.ensure_cursor_visible(cols, vis_rows);
+            self.ensure_cursor_visible(max_w, vis_rows, width_of);
             return EditEffect::TextChanged;
         }
         EditEffect::Unchanged

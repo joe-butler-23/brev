@@ -66,7 +66,6 @@ pub struct GlyphSlot {
 
 pub struct FontStack {
     pub sans: FontFace,
-    pub mono: FontFace,
     pub fallback: Option<FontFace>,
     slots: Vec<GlyphSlot>,
     alpha_arena: Vec<u8>,
@@ -388,53 +387,50 @@ impl FontStack {
         .or_else(|| files.iter().find_map(|p| FontFace::open(p)))
         .ok_or_else(|| "FreeType unavailable or no system fonts found".to_owned())?;
 
-        let mono = open_first(&[
-            "IBMPlexMono-Regular.otf",
-            "IBMPlexMono-Regular.ttf",
-            "JetBrainsMonoNerdFont-Regular.ttf",
-            "FiraCode-Regular.ttf",
-            "DejaVuSansMono.ttf",
-            "LiberationMono-Regular.ttf",
-        ])
-        .or_else(|| open_any_substr("mono"))
-        .or_else(|| files.iter().find_map(|p| FontFace::open(p)))
-        .ok_or_else(|| "no usable monospace/fallback font found".to_owned())?;
-
         let fallback = open_first(&["DejaVuSans.ttf", "NotoSans-Regular.ttf", "FreeSans.ttf"]);
 
         Ok(Self {
             sans,
-            mono,
             fallback,
             slots: vec![GlyphSlot::default(); 1024],
             alpha_arena: Vec::with_capacity(64 * 1024),
         })
     }
 
-    #[inline]
-    pub fn primary(&self, kind: u8) -> &FontFace {
-        if kind == 0 { &self.sans } else { &self.mono }
-    }
-
-    pub fn resolve(&self, kind: u8, ch: char) -> (u8, &FontFace, u16) {
-        let f = self.primary(kind);
-        let gid = f.glyph_id(ch);
+    pub fn resolve(&self, ch: char) -> (u8, &FontFace, u16) {
+        let gid = self.sans.glyph_id(ch);
         if gid != 0 {
-            return (kind, f, gid);
+            return (0, &self.sans, gid);
         }
         if let Some(fb) = &self.fallback {
             let fgid = fb.glyph_id(ch);
             if fgid != 0 {
-                return (2, fb, fgid);
+                return (1, fb, fgid);
             }
         }
-        (kind, f, 0)
+        (0, &self.sans, 0)
     }
 
-    pub fn get_cached(&mut self, kind: u8, ch: char, px_size: f32, sub_bin: u8) -> (GlyphSlot, &[u8]) {
+    pub fn measure_px(&self, px_size: f32, s: &str) -> f32 {
+        let mut w = 0.0f32;
+        let mut prev: Option<(u8, u16)> = None;
+        for ch in s.chars() {
+            let (fid, f, gid) = self.resolve(ch);
+            if let Some((pfid, pg)) = prev
+                && pfid == fid
+            {
+                w += f.pair_kern_px(pg, gid, px_size);
+            }
+            w += f.h_advance_px(gid, px_size);
+            prev = Some((fid, gid));
+        }
+        w
+    }
+
+    pub fn get_cached(&mut self, ch: char, px_size: f32, sub_bin: u8) -> (GlyphSlot, &[u8]) {
         let sb = sub_bin & 3;
         let s26 = (px_size * 64.0).round().max(64.0) as u32;
-        let key = ((kind as u64) << 58) | ((sb as u64) << 56) | ((s26 as u64) << 32) | (ch as u32 as u64);
+        let key = ((sb as u64) << 56) | ((s26 as u64) << 32) | (ch as u32 as u64);
         let idx = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as usize;
 
         if self.slots[idx].key == key && key != 0 {
@@ -443,7 +439,7 @@ impl FontStack {
             return (sl, &self.alpha_arena[sl.alpha_off as usize..sl.alpha_off as usize + len]);
         }
 
-        let (_, f, gid) = self.resolve(kind, ch);
+        let (_, f, gid) = self.resolve(ch);
         let (mut xmin, mut ymin, mut w, mut h, mut pitch, mut adv) = (0i32, 0i32, 0u32, 0u32, 0i32, 0.0f32);
         let buf_ptr = unsafe {
             br_ft_render_direct(
