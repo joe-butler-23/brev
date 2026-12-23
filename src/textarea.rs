@@ -262,6 +262,27 @@ impl TextArea {
         }
     }
 
+    pub fn handle_key_single(&mut self, kp: &KeyPress, wl: &mut WaylandEngine, collapse_paste: bool) -> EditEffect {
+        let sym = kp.sym;
+        if matches!(sym, XKB_KEY_UP | XKB_KEY_DOWN | XKB_KEY_PAGE_UP | XKB_KEY_PAGE_DOWN | XKB_KEY_RETURN | XKB_KEY_KP_ENTER) {
+            return EditEffect::Unchanged;
+        }
+        if kp.ctrl() && (sym == b'v' as u32 || sym == b'V' as u32) {
+            if let Some(clip) = wl.read_clipboard() {
+                let s = String::from_utf8_lossy(&clip);
+                if collapse_paste {
+                    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                    self.insert_str(&flat);
+                } else {
+                    self.insert_str(&s);
+                }
+                return EditEffect::TextChanged;
+            }
+            return EditEffect::Unchanged;
+        }
+        self.handle_key(kp, f32::INFINITY, 1, wl, |s| s.chars().count() as f32)
+    }
+
     pub fn handle_key(
         &mut self,
         kp: &KeyPress,

@@ -18,9 +18,9 @@ use sfnt::FontStack;
 use source::{PromptSource, SopsSecretSource, UpsertPrompt, load_catalog_from, select_prompt_source};
 use textarea::{EditEffect, TextArea, cursor_to_rc, wrap_lines};
 use wayland::{
-    KeyPress, PhysKbd, WaylandEngine, WlEvent, XKB_KEY_BACKSPACE, XKB_KEY_DELETE, XKB_KEY_DOWN, XKB_KEY_END,
-    XKB_KEY_ESCAPE, XKB_KEY_HOME, XKB_KEY_ISO_LEFT_TAB, XKB_KEY_KP_ENTER, XKB_KEY_LEFT, XKB_KEY_PAGE_DOWN,
-    XKB_KEY_PAGE_UP, XKB_KEY_RETURN, XKB_KEY_RIGHT, XKB_KEY_TAB, XKB_KEY_UP, XkbCore,
+    KeyPress, PhysKbd, WaylandEngine, WlEvent, XKB_KEY_BACKSPACE, XKB_KEY_DELETE, XKB_KEY_DOWN, XKB_KEY_ESCAPE,
+    XKB_KEY_ISO_LEFT_TAB, XKB_KEY_KP_ENTER, XKB_KEY_LEFT, XKB_KEY_PAGE_DOWN, XKB_KEY_PAGE_UP, XKB_KEY_RETURN,
+    XKB_KEY_RIGHT, XKB_KEY_TAB, XKB_KEY_UP, XkbCore,
 };
 
 unsafe extern "C" {
@@ -51,21 +51,21 @@ unsafe extern "C" {
     fn br_monotonic_ms() -> u32;
 }
 
-const W: u32 = 632;
-const H: u32 = 368;
+const W: u32 = 624;
+const H: u32 = 356;
 const VISIBLE_ROWS: usize = 9;
 
-// Data-anchored compact geometry: 102px trigger column + 496px Bringhurst-measure prompt surface
+// Pixel-aligned integer geometry (12px outer padding on all four sides)
 const LEFT_X: f32 = 12.0;
-const LEFT_W: f32 = 102.0;
-const RIGHT_X: f32 = 124.0;
-const RIGHT_W: f32 = W as f32 - RIGHT_X - 12.0; // 496.0
+const LEFT_W: f32 = 100.0;
+const RIGHT_X: f32 = 122.0;
+const RIGHT_W: f32 = W as f32 - RIGHT_X - 12.0; // 490.0
 const BODY_X: f32 = RIGHT_X + 14.0;
 const BODY_Y: f32 = 68.0;
-const BODY_W: f32 = RIGHT_W - 28.0; // 468.0
-const BODY_H: f32 = 250.0;
-const BODY_FONT_PX: f32 = 13.8;
-const BODY_LINE_H: f32 = 20.5;
+const BODY_W: f32 = RIGHT_W - 28.0; // 462.0
+const BODY_H: f32 = 240.0;
+const BODY_FONT_PX: f32 = 14.0;
+const BODY_LINE_H: f32 = 20.0;
 const BODY_VIS_ROWS: usize = 12;
 
 // High-contrast calm dark palette (BGRA for surfaces, RGB for text/borders)
@@ -73,12 +73,34 @@ const BG: [u8; 4] = [0x16, 0x12, 0x10, 0xfc];
 const SURFACE: [u8; 4] = [0x23, 0x1c, 0x18, 0xff];
 const SURFACE_HI: [u8; 4] = [0x3d, 0x2e, 0x26, 0xff];
 const SEL_BG: [u8; 4] = [0x6b, 0x4d, 0x3b, 0xff];
-const BORDER_DIM: [u8; 3] = [0x35, 0x3e, 0x4f];
+const SCROLL_THUMB: [u8; 4] = [0x74, 0x66, 0x5c, 0xd0];
+const BORDER_DIM: [u8; 3] = [0x3a, 0x44, 0x58];
 const ACCENT: [u8; 3] = [0x9c, 0xe0, 0xdf];
 const ACCENT_HI: [u8; 3] = [0xb8, 0xe0, 0x9c];
 const FG: [u8; 3] = [0xff, 0xff, 0xff];
 const FG_DIM: [u8; 3] = [0xa8, 0xb3, 0xc7];
 const URGENT: [u8; 3] = [0xf2, 0x8b, 0x94];
+
+// Dark-mode stem-weight compensation LUT: maps FreeType linear coverage a -> round(255 * (a/255)^(1/1.45))
+// so light text on dark backgrounds has crisp, Skia/Kitty-equivalent stroke weight with 0 float ops/pixel.
+const DARK_MODE_GAMMA: [u8; 256] = [
+      0,   6,  10,  13,  16,  19,  21,  24,  26,  28,  30,  32,  34,  36,  38,  40,
+     42,  43,  45,  47,  49,  50,  52,  54,  55,  57,  58,  60,  61,  63,  64,  66,
+     67,  69,  70,  71,  73,  74,  76,  77,  78,  80,  81,  82,  84,  85,  86,  87,
+     89,  90,  91,  92,  94,  95,  96,  97,  98, 100, 101, 102, 103, 104, 106, 107,
+    108, 109, 110, 111, 112, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
+    126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
+    142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157,
+    158, 159, 160, 161, 162, 163, 164, 165, 165, 166, 167, 168, 169, 170, 171, 172,
+    173, 174, 175, 176, 177, 178, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187,
+    187, 188, 189, 190, 191, 192, 193, 194, 195, 195, 196, 197, 198, 199, 200, 201,
+    201, 202, 203, 204, 205, 206, 207, 207, 208, 209, 210, 211, 212, 212, 213, 214,
+    215, 216, 217, 217, 218, 219, 220, 221, 221, 222, 223, 224, 225, 226, 226, 227,
+    228, 229, 230, 230, 231, 232, 233, 233, 234, 235, 236, 237, 237, 238, 239, 240,
+    241, 241, 242, 243, 244, 244, 245, 246, 247, 247, 248, 249, 250, 250, 251, 252,
+    253, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+];
 
 struct Canvas<'a> {
     buf: &'a mut [u8],
@@ -230,18 +252,28 @@ impl<'a> Canvas<'a> {
         rgb: [u8; 3],
         caret_bgra: [u8; 4],
         active: bool,
-        eb: &EditBuf,
+        ta: &TextArea,
     ) {
         let pxs = px_size * self.scale;
         let cap_px = (max_w - 6.0).max(20.0) * self.scale;
         let mut view_start = 0usize;
-        while view_start < eb.cursor && fonts.measure_px(pxs, &eb.text[view_start..eb.cursor]) > cap_px {
-            view_start += eb.text[view_start..].chars().next().map_or(1, char::len_utf8);
+        while view_start < ta.cursor && fonts.measure_px(pxs, &ta.text[view_start..ta.cursor]) > cap_px {
+            view_start += ta.text[view_start..].chars().next().map_or(1, char::len_utf8);
         }
-        self.draw_line(fonts, px_size, x, y, max_w, rgb, 0, rgb, &eb.text[view_start..]);
+        if active && let Some((sa, sb)) = ta.selection() {
+            let a = sa.max(view_start);
+            if sb > a {
+                let sx0 = fonts.measure_px(pxs, &ta.text[view_start..a]) / self.scale;
+                let sx1 = (fonts.measure_px(pxs, &ta.text[view_start..sb]) / self.scale).min(max_w);
+                if sx1 > sx0 {
+                    self.fill_rrect(x + sx0, y - 1.0, sx1 - sx0, px_size + 4.0, 2.0, SEL_BG, None);
+                }
+            }
+        }
+        self.draw_line(fonts, px_size, x, y, max_w, rgb, 0, rgb, &ta.text[view_start..]);
         if active {
-            let cx = fonts.measure_px(pxs, &eb.text[view_start..eb.cursor]) / self.scale;
-            self.fill_rrect((x + 0.5 + cx).min(x + max_w - 2.0), y - 1.0, 1.5, 18.0, 0.5, caret_bgra, None);
+            let cx = (fonts.measure_px(pxs, &ta.text[view_start..ta.cursor]) / self.scale).round();
+            self.fill_rrect((x + cx).min(x + max_w - 2.0), y - 1.0, 2.0, px_size + 3.0, 0.0, caret_bgra, None);
         }
     }
 
@@ -260,8 +292,9 @@ impl<'a> Canvas<'a> {
         active: bool,
         ta: &TextArea,
     ) {
+        let pxs = BODY_FONT_PX * self.scale;
         let wrap_w = w - 6.0;
-        let lines = wrap_lines(&ta.text, wrap_w, |s| fonts.measure_px(BODY_FONT_PX, s));
+        let lines = wrap_lines(&ta.text, wrap_w, |s| fonts.measure_px(pxs, s) / self.scale);
         let sel = if active { ta.selection() } else { None };
         let (cur_r, _) = cursor_to_rc(&ta.text, &lines, ta.cursor);
 
@@ -276,23 +309,24 @@ impl<'a> Canvas<'a> {
                 let x0 = if sa <= lr.start {
                     0.0
                 } else {
-                    fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..sa])
+                    fonts.measure_px(pxs, &ta.text[lr.start..sa]) / self.scale
                 };
                 let x1 = if sb >= lr.end {
-                    fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..lr.end])
+                    fonts.measure_px(pxs, &ta.text[lr.start..lr.end]) / self.scale
                 } else {
-                    fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..sb])
+                    fonts.measure_px(pxs, &ta.text[lr.start..sb]) / self.scale
                 };
                 if x1 > x0 {
                     self.fill_rrect(x + x0, row_y, (x1 - x0).min(w - x0), BODY_LINE_H - 2.0, 2.0, SEL_BG, None);
                 }
             }
 
-            self.draw_line(fonts, BODY_FONT_PX, x, row_y + 1.0, w, rgb, 0, rgb, &ta.text[lr.start..lr.end]);
+            // Already soft-wrapped to `wrap_w`, so pass generous `w + 8.0` to avoid spurious hinting ellipses.
+            self.draw_line(fonts, BODY_FONT_PX, x, row_y + 1.0, w + 8.0, rgb, 0, rgb, &ta.text[lr.start..lr.end]);
 
             if active && r == cur_r {
-                let cx = (x + fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..ta.cursor])).min(x + w - 3.0);
-                self.fill_rrect(cx, row_y, 1.5, BODY_LINE_H - 3.0, 0.5, caret_bgra, None);
+                let cx = (x + (fonts.measure_px(pxs, &ta.text[lr.start..ta.cursor]) / self.scale).round()).min(x + w - 2.0);
+                self.fill_rrect(cx, row_y, 2.0, BODY_LINE_H - 3.0, 0.0, caret_bgra, None);
             }
         }
 
@@ -301,7 +335,7 @@ impl<'a> Canvas<'a> {
             let thumb_h = ((vis_rows as f32 / lines.len() as f32) * track_h).max(20.0);
             let max_scroll = (lines.len() - vis_rows).max(1) as f32;
             let thumb_y = y + 2.0 + (ta.scroll_row as f32 / max_scroll) * (track_h - thumb_h);
-            self.fill_rrect(x + w + 2.0, thumb_y, 3.0, thumb_h, 1.5, [0x78, 0x6a, 0x60, 0xd0], None);
+            self.fill_rrect(x + w + 4.0, thumb_y.round(), 2.0, thumb_h.round(), 1.0, SCROLL_THUMB, None);
         }
     }
 
@@ -317,10 +351,11 @@ impl<'a> Canvas<'a> {
                 if px < 0 || px >= self.pw {
                     continue;
                 }
-                let a = alpha[row_off + gx] as u32;
-                if a == 0 {
+                let raw_a = alpha[row_off + gx];
+                if raw_a == 0 {
                     continue;
                 }
+                let a = DARK_MODE_GAMMA[raw_a as usize] as u32;
                 let idx = ((py * self.pw + px) * 4) as usize;
                 let inv = 255 - a;
                 self.buf[idx] = ((rgb[2] as u32 * a + self.buf[idx] as u32 * inv) / 255) as u8;
@@ -328,122 +363,6 @@ impl<'a> Canvas<'a> {
                 self.buf[idx + 2] = ((rgb[0] as u32 * a + self.buf[idx + 2] as u32 * inv) / 255) as u8;
             }
         }
-    }
-}
-
-#[derive(Default, Clone)]
-struct EditBuf {
-    text: String,
-    cursor: usize,
-}
-
-impl EditBuf {
-    fn set_str(&mut self, s: &str) {
-        self.text.clear();
-        self.text.push_str(s);
-        self.cursor = self.text.len();
-    }
-    fn clear(&mut self) {
-        self.text.clear();
-        self.cursor = 0;
-    }
-    fn insert_str(&mut self, s: &str) {
-        self.text.insert_str(self.cursor, s);
-        self.cursor += s.len();
-    }
-    fn backspace(&mut self) -> bool {
-        if self.cursor > 0
-            && let Some((prev_i, _)) = self.text[..self.cursor].char_indices().next_back()
-        {
-            self.text.replace_range(prev_i..self.cursor, "");
-            self.cursor = prev_i;
-            return true;
-        }
-        false
-    }
-    fn delete_fwd(&mut self) -> bool {
-        if self.cursor < self.text.len()
-            && let Some(ch) = self.text[self.cursor..].chars().next()
-        {
-            self.text.replace_range(self.cursor..self.cursor + ch.len_utf8(), "");
-            return true;
-        }
-        false
-    }
-    fn move_left(&mut self) -> bool {
-        if self.cursor > 0
-            && let Some((prev_i, _)) = self.text[..self.cursor].char_indices().next_back()
-        {
-            self.cursor = prev_i;
-            return true;
-        }
-        false
-    }
-    fn move_right(&mut self) -> bool {
-        if self.cursor < self.text.len()
-            && let Some(ch) = self.text[self.cursor..].chars().next()
-        {
-            self.cursor += ch.len_utf8();
-            return true;
-        }
-        false
-    }
-    fn delete_word_back(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-        let trimmed = self.text[..self.cursor].trim_end();
-        let cut = trimmed
-            .rfind(|c: char| c.is_whitespace() || c == ':' || c == '/')
-            .map_or(0, |i| if trimmed.as_bytes()[i].is_ascii_whitespace() { i + 1 } else { i });
-        self.text.replace_range(cut..self.cursor, "");
-        self.cursor = cut;
-        true
-    }
-
-    fn handle_key(&mut self, kp: &KeyPress, wl: &mut WaylandEngine) -> EditEffect {
-        let sym = kp.sym;
-        if sym == XKB_KEY_LEFT {
-            return if self.move_left() { EditEffect::CursorMoved } else { EditEffect::Unchanged };
-        }
-        if sym == XKB_KEY_RIGHT {
-            return if self.move_right() { EditEffect::CursorMoved } else { EditEffect::Unchanged };
-        }
-        if sym == XKB_KEY_HOME || (kp.ctrl() && sym == b'a' as u32) {
-            self.cursor = 0;
-            return EditEffect::CursorMoved;
-        }
-        if sym == XKB_KEY_END || (kp.ctrl() && sym == b'e' as u32) {
-            self.cursor = self.text.len();
-            return EditEffect::CursorMoved;
-        }
-        if sym == XKB_KEY_BACKSPACE {
-            return if self.backspace() { EditEffect::TextChanged } else { EditEffect::Unchanged };
-        }
-        if sym == XKB_KEY_DELETE {
-            return if self.delete_fwd() { EditEffect::TextChanged } else { EditEffect::Unchanged };
-        }
-        if kp.ctrl() && sym == b'u' as u32 {
-            self.clear();
-            return EditEffect::TextChanged;
-        }
-        if kp.ctrl() && sym == b'w' as u32 {
-            return if self.delete_word_back() { EditEffect::TextChanged } else { EditEffect::Unchanged };
-        }
-        if kp.ctrl() && (sym == b'v' as u32 || sym == b'V' as u32) {
-            if let Some(clip) = wl.read_clipboard() {
-                let s = String::from_utf8_lossy(&clip);
-                self.insert_str(&collapse_ws(&s));
-                return EditEffect::TextChanged;
-            }
-            return EditEffect::Unchanged;
-        }
-        let txt = kp.text();
-        if !kp.ctrl() && !kp.alt() && !kp.logo() && !txt.is_empty() && txt.chars().all(|c| !c.is_control()) {
-            self.insert_str(txt);
-            return EditEffect::TextChanged;
-        }
-        EditEffect::Unchanged
     }
 }
 
@@ -458,13 +377,14 @@ enum Focus {
 #[derive(Default)]
 struct Draft {
     editing_id: Option<String>,
+    creating_new: bool,
     preserved_title: String,
     read_only: bool,
     is_secret: bool,
     word: bool,
     propagate_case: bool,
-    triggers: EditBuf,
-    tags: EditBuf,
+    triggers: TextArea,
+    tags: TextArea,
     body: TextArea,
     dirty: bool,
 }
@@ -487,8 +407,8 @@ struct Engine {
     kbds: Vec<PhysKbd>,
 
     hits: Vec<RankedHit>,
-    query: EditBuf,
-    sel: usize, // `0..hits.len()` = existing entry; `hits.len()` = `+ New prompt` virtual row
+    query: TextArea,
+    sel: usize,
     scroll: usize,
     focus: Focus,
     draft: Draft,
@@ -565,10 +485,6 @@ fn trigger_signature_set(cat: &Catalog) -> Vec<(String, u8)> {
 }
 
 impl Engine {
-    fn total_list_rows(&self) -> usize {
-        self.hits.len() + 1 // trailing `+ New prompt` virtual row
-    }
-
     fn compute_watch_fp(&self) -> u64 {
         self.source.watch_fingerprint().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.secrets.watch_fingerprint()
     }
@@ -587,7 +503,7 @@ impl Engine {
 
     fn refilter(&mut self) {
         rank_entries(&self.cat, &self.query.text, &mut self.hits);
-        if self.sel >= self.total_list_rows() {
+        if self.sel >= self.hits.len() {
             self.sel = 0;
         }
         self.scroll = 0;
@@ -598,6 +514,7 @@ impl Engine {
 
     fn sync_draft_from_selection(&mut self) {
         self.draft.dirty = false;
+        self.draft.creating_new = false;
         if let Some(hit) = self.hits.get(self.sel) {
             let e = self.cat.entries[hit.idx];
             let id = self.cat.entry_id(&e);
@@ -608,9 +525,9 @@ impl Engine {
             self.draft.word = e.left_word() && e.right_word();
             self.draft.propagate_case = e.propagate_case();
             let trigs: Vec<&str> = self.cat.entry_trigs(&e).iter().map(|&sp| self.cat.str(sp)).collect();
-            self.draft.triggers.set_str(&trigs.join(", "));
+            self.draft.triggers.set_text(&trigs.join(", "));
             let tags: Vec<String> = self.cat.entry_tags(&e).iter().map(|&sp| format!("#{}", self.cat.str(sp))).collect();
-            self.draft.tags.set_str(&tags.join(" "));
+            self.draft.tags.set_text(&tags.join(" "));
             if e.is_secret() {
                 self.draft.body.clear();
             } else {
@@ -622,27 +539,23 @@ impl Engine {
     }
 
     fn start_new_prompt(&mut self) {
-        self.sel = self.hits.len();
-        if self.sel >= self.scroll + VISIBLE_ROWS {
-            self.scroll = self.sel + 1 - VISIBLE_ROWS;
-        }
-        self.draft = Draft::default();
+        self.draft = Draft { creating_new: true, ..Draft::default() };
         let mut init_trigs = Vec::new();
         let mut init_tags = Vec::new();
         for tok in self.query.text.split_whitespace() {
             if let Some(t) = tok.strip_prefix('#') {
                 if !t.is_empty() {
-                    init_tags.push(t);
+                    init_tags.push(format!("#{t}"));
                 }
             } else if tok.starts_with(':') || tok.starts_with(';') {
                 init_trigs.push(tok);
             }
         }
         if !init_trigs.is_empty() {
-            self.draft.triggers.set_str(&init_trigs.join(", "));
+            self.draft.triggers.set_text(&init_trigs.join(", "));
         }
         if !init_tags.is_empty() {
-            self.draft.tags.set_str(&init_tags.join(", "));
+            self.draft.tags.set_text(&init_tags.join(" "));
         }
         self.focus = if self.draft.triggers.text.is_empty() { Focus::Triggers } else { Focus::Body };
         self.notice.clear();
@@ -832,22 +745,22 @@ impl Engine {
 
         let mut c = Canvas { buf: slice, pw: pw as i32, ph: ph as i32, scale: s as f32 };
         let caret_bgra = [ACCENT[2], ACCENT[1], ACCENT[0], 255];
-        c.fill_rrect(1.0, 1.0, W as f32 - 2.0, H as f32 - 2.0, 10.0, BG, Some((1.5, BORDER_DIM)));
+        c.fill_rrect(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)));
 
-        // --- Top Search Bar ---
-        let search_border = (self.focus == Focus::Search).then_some((1.5, ACCENT));
-        c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 7.0, SURFACE, search_border);
+        // --- Top Search Bar (pixel-aligned integers) ---
+        let search_border = if self.focus == Focus::Search { (1.0, ACCENT) } else { (1.0, BORDER_DIM) };
+        c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 6.0, SURFACE, Some(search_border));
         if self.query.text.is_empty() {
-            c.draw_line(fonts, 14.0, 24.0, 20.5, W as f32 - 48.0, FG_DIM, 0, FG_DIM, "Search…");
+            c.draw_line(fonts, 14.0, 27.0, 20.0, W as f32 - 52.0, FG_DIM, 0, FG_DIM, "Search…");
             if self.focus == Focus::Search {
-                c.fill_rrect(23.0, 20.0, 1.5, 17.0, 0.5, caret_bgra, None);
+                c.fill_rrect(23.0, 19.0, 2.0, 18.0, 0.0, caret_bgra, None);
             }
         } else {
             c.draw_edit_line(
                 fonts,
                 14.0,
                 24.0,
-                20.5,
+                20.0,
                 W as f32 - 48.0,
                 FG,
                 caret_bgra,
@@ -856,58 +769,84 @@ impl Engine {
             );
         }
 
-        // --- Left Column: Single Source of Truth for Triggers (In-Place Editable!) ---
-        let total = self.hits.len() + 1;
+        // --- Left Column: Pure Trigger List (No `+ New` Row; In-Place Trigger Edit on Tab / Alt+N) ---
         let mut y = 56.0;
-        for row_i in self.scroll..total.min(self.scroll + VISIBLE_ROWS) {
-            let selected = row_i == self.sel;
-            let editing_trig = selected && self.focus == Focus::Triggers;
-            if selected {
-                let border = editing_trig.then_some((1.5, ACCENT));
-                c.fill_rrect(LEFT_X, y, LEFT_W, 30.0, 6.0, SURFACE_HI, border);
-                if !editing_trig {
-                    c.fill_rrect(LEFT_X, y + 6.0, 2.5, 18.0, 1.25, caret_bgra, None);
+        if self.draft.creating_new {
+            let border = (self.focus == Focus::Triggers).then_some((1.0, ACCENT));
+            c.fill_rrect(LEFT_X, y, LEFT_W, 28.0, 5.0, SURFACE_HI, border);
+            if self.draft.triggers.text.is_empty() {
+                c.draw_line(fonts, 14.0, LEFT_X + 10.0, y + 6.0, LEFT_W - 18.0, FG_DIM, 0, FG_DIM, ":trig");
+                if self.focus == Focus::Triggers {
+                    c.fill_rrect(LEFT_X + 9.0, y + 5.0, 2.0, 18.0, 0.0, caret_bgra, None);
                 }
-            }
-            if editing_trig {
-                if self.draft.triggers.text.is_empty() {
-                    c.draw_line(fonts, 13.5, LEFT_X + 9.0, y + 6.5, LEFT_W - 16.0, FG_DIM, 0, FG_DIM, ":trig");
-                    c.fill_rrect(LEFT_X + 8.5, y + 6.0, 1.5, 17.0, 0.5, caret_bgra, None);
-                } else {
-                    c.draw_edit_line(
-                        fonts,
-                        13.5,
-                        LEFT_X + 9.0,
-                        y + 6.5,
-                        LEFT_W - 16.0,
-                        ACCENT,
-                        caret_bgra,
-                        true,
-                        &self.draft.triggers,
-                    );
-                }
-            } else if let Some(hit) = self.hits.get(row_i) {
-                let ent = &self.cat.entries[hit.idx];
-                let (label, hi) = if ent.trig_count > 0 {
-                    (self.cat.str(ent.disp_trig), hit.trig_hi)
-                } else {
-                    (self.cat.str(ent.summary), hit.sum_hi)
-                };
-                let fg = if selected { ACCENT } else { [0xd8, 0xe1, 0xee] };
-                c.draw_line(fonts, 13.8, LEFT_X + 10.0, y + 6.5, LEFT_W - 16.0, fg, hi, ACCENT_HI, label);
             } else {
-                let is_draft_new = selected && self.draft.editing_id.is_none() && !self.draft.triggers.text.is_empty();
-                let txt = if is_draft_new { self.draft.triggers.text.as_str() } else { "+ New" };
-                let fg = if selected { ACCENT_HI } else { FG_DIM };
-                c.draw_line(fonts, 13.5, LEFT_X + 10.0, y + 6.5, LEFT_W - 16.0, fg, 0, fg, txt);
+                c.draw_edit_line(
+                    fonts,
+                    14.0,
+                    LEFT_X + 10.0,
+                    y + 6.0,
+                    LEFT_W - 18.0,
+                    ACCENT,
+                    caret_bgra,
+                    self.focus == Focus::Triggers,
+                    &self.draft.triggers,
+                );
             }
-            y += 33.0;
+        } else {
+            for row_i in self.scroll..self.hits.len().min(self.scroll + VISIBLE_ROWS) {
+                let selected = row_i == self.sel;
+                let editing_trig = selected && self.focus == Focus::Triggers;
+                if selected {
+                    let border = editing_trig.then_some((1.0, ACCENT));
+                    c.fill_rrect(LEFT_X, y, LEFT_W, 28.0, 5.0, SURFACE_HI, border);
+                    if !editing_trig {
+                        c.fill_rrect(LEFT_X, y + 6.0, 2.0, 16.0, 1.0, caret_bgra, None);
+                    }
+                }
+                if editing_trig {
+                    if self.draft.triggers.text.is_empty() {
+                        c.draw_line(fonts, 14.0, LEFT_X + 10.0, y + 6.0, LEFT_W - 18.0, FG_DIM, 0, FG_DIM, ":trig");
+                        c.fill_rrect(LEFT_X + 9.0, y + 5.0, 2.0, 18.0, 0.0, caret_bgra, None);
+                    } else {
+                        c.draw_edit_line(
+                            fonts,
+                            14.0,
+                            LEFT_X + 10.0,
+                            y + 6.0,
+                            LEFT_W - 18.0,
+                            ACCENT,
+                            caret_bgra,
+                            true,
+                            &self.draft.triggers,
+                        );
+                    }
+                } else {
+                    let hit = self.hits[row_i];
+                    let ent = &self.cat.entries[hit.idx];
+                    let (label, hi) = if ent.trig_count > 0 {
+                        (self.cat.str(ent.disp_trig), hit.trig_hi)
+                    } else {
+                        (self.cat.str(ent.summary), hit.sum_hi)
+                    };
+                    let fg = if selected { ACCENT } else { [0xd8, 0xe1, 0xee] };
+                    c.draw_line(fonts, 14.0, LEFT_X + 10.0, y + 6.0, LEFT_W - 18.0, fg, hi, ACCENT_HI, label);
+                }
+                y += 32.0;
+            }
+            // Quiet 2px scrollbar when list exceeds visible rows.
+            if self.hits.len() > VISIBLE_ROWS {
+                let track_h = 284.0f32;
+                let thumb_h = ((VISIBLE_ROWS as f32 / self.hits.len() as f32) * track_h).max(20.0);
+                let max_scroll = (self.hits.len() - VISIBLE_ROWS).max(1) as f32;
+                let thumb_y = 56.0 + (self.scroll as f32 / max_scroll) * (track_h - thumb_h);
+                c.fill_rrect(LEFT_X + LEFT_W + 4.0, thumb_y.round(), 2.0, thumb_h.round(), 1.0, SCROLL_THUMB, None);
+            }
         }
 
-        // --- Right Pane: Pure Prompt Surface (No Header Row, No Duplicate Trigger, `#tag` Bottom-Right) ---
+        // --- Right Pane: Pure Prompt Surface (`#tag` Quietly in Bottom-Right) ---
         let body_active = self.focus == Focus::Body;
-        let card_border = body_active.then_some((1.5, ACCENT));
-        c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 300.0, 8.0, SURFACE, card_border);
+        let card_border = body_active.then_some((1.0, ACCENT));
+        c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, card_border);
 
         if self.draft.is_secret {
             if self.reveal_secret
@@ -921,7 +860,7 @@ impl Engine {
                 c.draw_line(fonts, 14.0, BODY_X, BODY_Y + 96.0, BODY_W, FG_DIM, 0, FG_DIM, "••••••••");
             }
         } else if self.draft.body.text.is_empty() && !body_active {
-            c.draw_line(fonts, BODY_FONT_PX, BODY_X, BODY_Y + 2.0, BODY_W, FG_DIM, 0, FG_DIM, "Prompt…");
+            c.draw_line(fonts, BODY_FONT_PX, BODY_X, BODY_Y + 1.0, BODY_W, FG_DIM, 0, FG_DIM, "Prompt…");
         } else {
             let fg = if self.draft.read_only { FG_DIM } else { FG };
             c.draw_textarea(
@@ -938,33 +877,33 @@ impl Engine {
             );
         }
 
-        // Bottom-right `#tag` (quiet when browsing, in-place editable pill when `Focus::Tags`)
-        let tag_y = 330.0;
-        let max_tag_w = 210.0f32;
+        // Bottom-right `#tag` (integer-aligned, quiet when browsing, in-place editable pill on `Focus::Tags`)
+        let tag_y = 320.0;
+        let max_tag_w = 200.0f32;
         if self.focus == Focus::Tags {
             let tx = RIGHT_X + RIGHT_W - max_tag_w - 10.0;
-            c.fill_rrect(tx - 6.0, tag_y - 4.0, max_tag_w + 12.0, 24.0, 5.0, SURFACE_HI, Some((1.0, ACCENT)));
+            c.fill_rrect(tx - 6.0, tag_y - 4.0, max_tag_w + 12.0, 22.0, 4.0, SURFACE_HI, Some((1.0, ACCENT)));
             if self.draft.tags.text.is_empty() {
-                c.draw_line(fonts, 12.5, tx, tag_y, max_tag_w, FG_DIM, 0, FG_DIM, "#tag");
-                c.fill_rrect(tx - 0.5, tag_y - 0.5, 1.5, 16.0, 0.5, caret_bgra, None);
+                c.draw_line(fonts, 12.0, tx, tag_y, max_tag_w, FG_DIM, 0, FG_DIM, "#tag");
+                c.fill_rrect(tx - 1.0, tag_y - 1.0, 2.0, 15.0, 0.0, caret_bgra, None);
             } else {
-                c.draw_edit_line(fonts, 12.5, tx, tag_y, max_tag_w, ACCENT_HI, caret_bgra, true, &self.draft.tags);
+                c.draw_edit_line(fonts, 12.0, tx, tag_y, max_tag_w, ACCENT_HI, caret_bgra, true, &self.draft.tags);
             }
         } else if !self.draft.tags.text.is_empty() {
-            let tw = fonts.measure_px(12.5, &self.draft.tags.text).min(max_tag_w);
+            let tw = (fonts.measure_px(12.0 * s as f32, &self.draft.tags.text) / s as f32).min(max_tag_w).round();
             let tx = RIGHT_X + RIGHT_W - tw - 14.0;
             let col = if self.draft.read_only { FG_DIM } else { ACCENT_HI };
-            c.draw_line(fonts, 12.5, tx, tag_y, max_tag_w, col, 0, col, &self.draft.tags.text);
+            c.draw_line(fonts, 12.0, tx, tag_y, max_tag_w, col, 0, col, &self.draft.tags.text);
         }
 
-        // Bottom-left toast ONLY when an explicit error or confirmation notice exists (opposite `#tag`).
+        // Bottom-left toast ONLY when an explicit error or confirmation notice exists.
         let toast = if !self.notice.is_empty() {
             Some((self.notice.as_str(), if self.notice_is_err { URGENT } else { ACCENT_HI }))
         } else {
             self.cat.errors.first().map(|e| (e.as_str(), URGENT))
         };
         if let Some((msg, col)) = toast {
-            c.draw_line(fonts, 12.5, BODY_X, tag_y, RIGHT_W - max_tag_w - 36.0, col, 0, col, msg);
+            c.draw_line(fonts, 12.0, BODY_X, tag_y, RIGHT_W - max_tag_w - 36.0, col, 0, col, msg);
         }
 
         let _ = self.wl.present_canvas();
@@ -1003,7 +942,7 @@ impl Engine {
                     return;
                 }
                 if sym == XKB_KEY_TAB || sym == XKB_KEY_ISO_LEFT_TAB {
-                    if self.sel >= self.hits.len() {
+                    if self.hits.is_empty() {
                         self.start_new_prompt();
                     } else if self.draft.read_only {
                         self.notice = if self.draft.is_secret {
@@ -1068,7 +1007,7 @@ impl Engine {
                     return;
                 }
                 if sym == XKB_KEY_DOWN || (kp.ctrl() && (sym == b'n' as u32 || sym == b'j' as u32)) {
-                    if self.sel + 1 < self.total_list_rows() {
+                    if self.sel + 1 < self.hits.len() {
                         self.sel += 1;
                         if self.sel >= self.scroll + VISIBLE_ROWS {
                             self.scroll = self.sel + 1 - VISIBLE_ROWS;
@@ -1089,7 +1028,7 @@ impl Engine {
                     }
                     return;
                 }
-                match self.query.handle_key(&kp, &mut self.wl) {
+                match self.query.handle_key_single(&kp, &mut self.wl, true) {
                     EditEffect::TextChanged => {
                         self.refilter();
                         self.render_overlay();
@@ -1142,12 +1081,17 @@ impl Engine {
                 let eff = match self.focus {
                     Focus::Body => {
                         let fonts = self.fonts.as_deref();
+                        let scale = self.wl.scale() as f32;
+                        let pxs = BODY_FONT_PX * scale;
                         self.draft.body.handle_key(&kp, BODY_W - 6.0, BODY_VIS_ROWS, &mut self.wl, |s| {
-                            fonts.map_or_else(|| s.chars().count() as f32 * 8.0, |fs| fs.measure_px(BODY_FONT_PX, s))
+                            fonts.map_or_else(
+                                || s.chars().count() as f32 * 8.0,
+                                |fs| fs.measure_px(pxs, s) / scale,
+                            )
                         })
                     }
-                    Focus::Triggers => self.draft.triggers.handle_key(&kp, &mut self.wl),
-                    Focus::Tags => self.draft.tags.handle_key(&kp, &mut self.wl),
+                    Focus::Triggers => self.draft.triggers.handle_key_single(&kp, &mut self.wl, true),
+                    Focus::Tags => self.draft.tags.handle_key_single(&kp, &mut self.wl, true),
                     Focus::Search => EditEffect::Unchanged,
                 };
                 match eff {
@@ -1396,7 +1340,7 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
         wl,
         kbds,
         hits: Vec::new(),
-        query: EditBuf::default(),
+        query: TextArea::default(),
         sel: 0,
         scroll: 0,
         focus: Focus::Search,
