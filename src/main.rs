@@ -15,7 +15,7 @@ use automaton::{CommitFire, RankedHit, RollingMatcher, rank_entries};
 use catalog::{CaseStyle, Catalog, ZeroStr, collapse_ws, json_escape, parse_tags_input, parse_triggers_input};
 use sfnt::FontStack;
 use source::{PromptSource, SopsSecretSource, UpsertPrompt, load_catalog_from, select_prompt_source};
-use textarea::{EditEffect, TextArea, cursor_to_rc, wrap_lines};
+use textarea::{Clipboard, EditEffect, TextArea, cursor_to_rc, wrap_lines};
 use wayland::{
     KeyPress, PhysKbd, WaylandEngine, WlEvent, XKB_KEY_BACKSPACE, XKB_KEY_DELETE, XKB_KEY_DOWN, XKB_KEY_ESCAPE,
     XKB_KEY_ISO_LEFT_TAB, XKB_KEY_KP_ENTER, XKB_KEY_LEFT, XKB_KEY_PAGE_DOWN, XKB_KEY_PAGE_UP, XKB_KEY_RETURN,
@@ -304,9 +304,34 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Proportional kerning-aware `IBMPlexSans` multiline text area renderer.
     #[allow(clippy::too_many_arguments)]
-    fn draw_textarea(
+    fn draw_input(
+        &mut self,
+        fonts: &mut FontStack,
+        px_size: f32,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        rgb: [u8; 3],
+        caret_bgra: [u8; 4],
+        active: bool,
+        placeholder: &str,
+        ta: &TextArea,
+    ) {
+        if ta.text.is_empty() {
+            let px = if active { x + 3.0 } else { x };
+            self.draw_line(fonts, px_size, px, y, (max_w - (px - x)).max(0.0), FG_DIM, 0, FG_DIM, placeholder);
+            if active {
+                self.fill_rrect(x - 1.0, y - 1.0, 2.0, px_size + 3.0, 0.0, caret_bgra, None);
+            }
+        } else {
+            self.draw_edit_line(fonts, px_size, x, y, max_w, rgb, caret_bgra, active, ta);
+        }
+    }
+
+    /// Proportional kerning-aware `IBMPlexSans` multiline text renderer (zero-copy `&str` in Browse, cursor/sel in Edit).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_body_text(
         &mut self,
         fonts: &mut FontStack,
         x: f32,
@@ -316,16 +341,17 @@ impl<'a> Canvas<'a> {
         vis_rows: usize,
         rgb: [u8; 3],
         caret_bgra: [u8; 4],
-        active: bool,
-        ta: &TextArea,
+        text: &str,
+        scroll_row: usize,
+        edit: Option<&TextArea>,
     ) {
         let wrap_w = w - 6.0;
-        let lines = wrap_lines(&ta.text, wrap_w, |prev, ch| fonts.char_step_px(BODY_FONT_PX, prev, ch));
-        let sel = if active { ta.selection() } else { None };
-        let (cur_r, _) = cursor_to_rc(&ta.text, &lines, ta.cursor);
+        let lines = wrap_lines(text, wrap_w, |prev, ch| fonts.char_step_px(BODY_FONT_PX, prev, ch));
+        let sel = edit.and_then(TextArea::selection);
+        let cur_r = edit.map(|ta| cursor_to_rc(text, &lines, ta.cursor).0);
 
-        for (vi, lr) in lines.iter().skip(ta.scroll_row).take(vis_rows).enumerate() {
-            let r = ta.scroll_row + vi;
+        for (vi, lr) in lines.iter().skip(scroll_row).take(vis_rows).enumerate() {
+            let r = scroll_row + vi;
             let row_y = y + vi as f32 * BODY_LINE_H;
 
             if let Some((sa, sb)) = sel
@@ -335,12 +361,12 @@ impl<'a> Canvas<'a> {
                 let x0 = if sa <= lr.start {
                     0.0
                 } else {
-                    fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..sa])
+                    fonts.measure_px(BODY_FONT_PX, &text[lr.start..sa])
                 };
                 let x1 = if sb >= lr.end {
-                    fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..lr.end])
+                    fonts.measure_px(BODY_FONT_PX, &text[lr.start..lr.end])
                 } else {
-                    fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..sb])
+                    fonts.measure_px(BODY_FONT_PX, &text[lr.start..sb])
                 };
                 if x1 > x0 {
                     self.fill_rrect(x + x0, row_y, (x1 - x0).min(w - x0), BODY_LINE_H - 2.0, 2.0, SEL_BG, None);
@@ -348,10 +374,12 @@ impl<'a> Canvas<'a> {
             }
 
             // Already soft-wrapped to `wrap_w`, so pass generous `w + 8.0` to avoid spurious hinting ellipses.
-            self.draw_line(fonts, BODY_FONT_PX, x, row_y + 1.0, w + 8.0, rgb, 0, rgb, &ta.text[lr.start..lr.end]);
+            self.draw_line(fonts, BODY_FONT_PX, x, row_y + 1.0, w + 8.0, rgb, 0, rgb, &text[lr.start..lr.end]);
 
-            if active && r == cur_r {
-                let cx = (x + fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..ta.cursor]).round()).min(x + w - 2.0);
+            if let Some(ta) = edit
+                && cur_r == Some(r)
+            {
+                let cx = (x + fonts.measure_px(BODY_FONT_PX, &text[lr.start..ta.cursor]).round()).min(x + w - 2.0);
                 self.fill_rrect(cx, row_y, 2.0, BODY_LINE_H - 3.0, 0.0, caret_bgra, None);
             }
         }
@@ -360,7 +388,7 @@ impl<'a> Canvas<'a> {
             let track_h = h - 4.0;
             let thumb_h = ((vis_rows as f32 / lines.len() as f32) * track_h).max(20.0);
             let max_scroll = (lines.len() - vis_rows).max(1) as f32;
-            let thumb_y = y + 2.0 + (ta.scroll_row as f32 / max_scroll) * (track_h - thumb_h);
+            let thumb_y = y + 2.0 + (scroll_row as f32 / max_scroll) * (track_h - thumb_h);
             self.fill_rrect(x + w + 4.0, thumb_y.round(), 2.0, thumb_h.round(), 1.0, SCROLL_THUMB, None);
         }
     }
@@ -405,34 +433,375 @@ impl<'a> Canvas<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Focus {
-    Search,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EditField {
     Body,
     Triggers,
     Tags,
 }
 
-#[derive(Default)]
-struct Draft {
-    loaded_idx: Option<usize>,
+#[derive(Default, Clone)]
+struct EditDraft {
     editing_id: Option<String>,
     creating_new: bool,
     preserved_title: String,
-    read_only: bool,
-    is_secret: bool,
     word: bool,
     propagate_case: bool,
     triggers: TextArea,
     tags: TextArea,
     body: TextArea,
-    dirty: bool,
 }
 
+enum OverlayMode {
+    Browse { reveal_secret: bool },
+    Edit { field: EditField, draft: Box<EditDraft> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PostCloseAction {
     None,
     Expand(usize),
     Copy(usize),
+}
+
+enum UiEffect {
+    None,
+    Redraw,
+    Close(PostCloseAction),
+    Save(UpsertPrompt),
+    Delete(String),
+}
+
+/// Pure, I/O-free popup state machine: illegal UI states (editing secrets/read-only entries, browse-mode draft drift,
+/// forgotten dirty flags) are unconstructible by type.
+struct UiState {
+    hits: Vec<RankedHit>,
+    query: TextArea,
+    sel: usize,
+    scroll: usize,
+    mode: OverlayMode,
+    notice: String,
+    notice_is_err: bool,
+}
+
+impl UiState {
+    fn new() -> Self {
+        Self {
+            hits: Vec::new(),
+            query: TextArea::default(),
+            sel: 0,
+            scroll: 0,
+            mode: OverlayMode::Browse { reveal_secret: false },
+            notice: String::new(),
+            notice_is_err: false,
+        }
+    }
+
+    fn reset(&mut self, cat: &Catalog) {
+        self.query.clear();
+        self.sel = 0;
+        self.scroll = 0;
+        self.mode = OverlayMode::Browse { reveal_secret: false };
+        self.notice.clear();
+        self.notice_is_err = false;
+        self.refilter(cat);
+    }
+
+    fn clamp_list(&mut self) {
+        if self.hits.is_empty() {
+            self.sel = 0;
+            self.scroll = 0;
+            return;
+        }
+        if self.sel >= self.hits.len() {
+            self.sel = self.hits.len() - 1;
+        }
+        if self.sel < self.scroll {
+            self.scroll = self.sel;
+        } else if self.sel >= self.scroll + VISIBLE_ROWS {
+            self.scroll = self.sel + 1 - VISIBLE_ROWS;
+        }
+        let max_scroll = self.hits.len().saturating_sub(VISIBLE_ROWS);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
+    }
+
+    fn refilter(&mut self, cat: &Catalog) {
+        rank_entries(cat, &self.query.text, &mut self.hits);
+        if self.sel >= self.hits.len() {
+            self.sel = 0;
+        }
+        self.scroll = 0;
+        self.clamp_list();
+    }
+
+    fn start_new_prompt(&mut self) {
+        let mut draft = EditDraft { creating_new: true, ..EditDraft::default() };
+        let mut init_trigs = Vec::new();
+        let mut init_tags = Vec::new();
+        for tok in self.query.text.split_whitespace() {
+            if let Some(t) = tok.strip_prefix('#') {
+                if !t.is_empty() {
+                    init_tags.push(format!("#{t}"));
+                }
+            } else if tok.starts_with(':') || tok.starts_with(';') {
+                init_trigs.push(tok);
+            }
+        }
+        if !init_trigs.is_empty() {
+            draft.triggers.set_text(&init_trigs.join(", "));
+        }
+        if !init_tags.is_empty() {
+            draft.tags.set_text(&init_tags.join(" "));
+        }
+        let field = if draft.triggers.text.is_empty() { EditField::Triggers } else { EditField::Body };
+        self.mode = OverlayMode::Edit { field, draft: Box::new(draft) };
+        self.notice.clear();
+        self.notice_is_err = false;
+    }
+
+    fn enter_edit(&mut self, cat: &Catalog, field: EditField) {
+        let Some(hit) = self.hits.get(self.sel) else {
+            self.start_new_prompt();
+            return;
+        };
+        let e = cat.entries[hit.idx];
+        if !e.is_editable() {
+            self.notice = if e.is_secret() {
+                "SOPS secret is read-only (edit via sops)".into()
+            } else {
+                "Built-in read-only prompt".into()
+            };
+            self.notice_is_err = true;
+            return;
+        }
+        let id = cat.entry_id(&e);
+        let mut draft = EditDraft {
+            editing_id: (!id.is_empty()).then(|| id.to_owned()),
+            creating_new: false,
+            preserved_title: cat.str(e.summary).to_owned(),
+            word: e.left_word() && e.right_word(),
+            propagate_case: e.propagate_case(),
+            ..EditDraft::default()
+        };
+        let trigs: Vec<&str> = cat.entry_trigs(&e).iter().map(|&sp| cat.str(sp)).collect();
+        draft.triggers.set_text(&trigs.join(", "));
+        let tags: Vec<String> = cat.entry_tags(&e).iter().map(|&sp| format!("#{}", cat.str(sp))).collect();
+        draft.tags.set_text(&tags.join(" "));
+        draft.body.set_text(cat.str(e.body));
+        self.mode = OverlayMode::Edit { field, draft: Box::new(draft) };
+    }
+
+    fn build_save_request(draft: &EditDraft, cat: &Catalog) -> Result<UpsertPrompt, String> {
+        if draft.body.text.is_empty() {
+            return Err("Prompt text cannot be empty".into());
+        }
+        let editing_id = draft.editing_id.as_deref();
+        let mut existing: HashSet<&str> = HashSet::new();
+        for e in &cat.entries {
+            if editing_id.is_some_and(|eid| cat.entry_id(e) == eid) {
+                continue;
+            }
+            for &sp in cat.entry_trigs(e) {
+                existing.insert(cat.str(sp));
+            }
+        }
+        let triggers = parse_triggers_input(&draft.triggers.text, &existing, editing_id.is_none())?;
+        let tags = parse_tags_input(&draft.tags.text);
+        let title = if !draft.preserved_title.is_empty() {
+            draft.preserved_title.clone()
+        } else {
+            collapse_ws(&draft.body.text).chars().take(80).collect()
+        };
+        Ok(UpsertPrompt {
+            id: draft.editing_id.clone(),
+            title,
+            triggers,
+            replace: draft.body.text.clone(),
+            tags,
+            word: draft.word,
+            propagate_case: draft.propagate_case,
+        })
+    }
+
+    fn on_save_result(&mut self, res: Result<String, String>, primary: &str, source_name: &str, cat: &Catalog) {
+        match res {
+            Ok(saved_id) => {
+                self.mode = OverlayMode::Browse { reveal_secret: false };
+                self.query.clear();
+                self.refilter(cat);
+                if let Some(pos) = self.hits.iter().position(|h| {
+                    let e = &cat.entries[h.idx];
+                    (!saved_id.is_empty() && cat.entry_id(e) == saved_id) || cat.primary(e) == primary
+                }) {
+                    self.sel = pos;
+                    self.clamp_list();
+                }
+                self.notice = format!("Saved {primary} ({source_name})");
+                self.notice_is_err = false;
+            }
+            Err(e) => {
+                self.notice = e;
+                self.notice_is_err = true;
+            }
+        }
+    }
+
+    fn on_delete_result(&mut self, res: Result<(), String>, cat: &Catalog) {
+        match res {
+            Ok(()) => {
+                self.refilter(cat);
+                self.notice = "Deleted prompt".into();
+                self.notice_is_err = false;
+            }
+            Err(e) => {
+                self.notice = e;
+                self.notice_is_err = true;
+            }
+        }
+    }
+
+    fn step(
+        &mut self,
+        kp: KeyPress,
+        cat: &Catalog,
+        clip: &mut impl Clipboard,
+        step_w: impl FnMut(Option<char>, char) -> f32,
+    ) -> UiEffect {
+        let had_notice = !self.notice.is_empty();
+        self.notice.clear();
+        self.notice_is_err = false;
+        let sym = kp.sym;
+
+        if kp.alt() && (sym == b'n' as u32 || sym == b'N' as u32) {
+            self.start_new_prompt();
+            return UiEffect::Redraw;
+        }
+
+        match &mut self.mode {
+            OverlayMode::Browse { reveal_secret } => {
+                if kp.alt() && (sym == b'r' as u32 || sym == b'R' as u32) {
+                    *reveal_secret = !*reveal_secret;
+                    return UiEffect::Redraw;
+                }
+                if sym == XKB_KEY_ESCAPE || (kp.ctrl() && (sym == b'c' as u32 || sym == b'g' as u32)) {
+                    return UiEffect::Close(PostCloseAction::None);
+                }
+                if sym == XKB_KEY_TAB || sym == XKB_KEY_ISO_LEFT_TAB {
+                    let field = if kp.shift() || sym == XKB_KEY_ISO_LEFT_TAB { EditField::Tags } else { EditField::Body };
+                    self.enter_edit(cat, field);
+                    return UiEffect::Redraw;
+                }
+                if kp.alt() && (sym == b'd' as u32 || sym == b'D' as u32) {
+                    if let Some(hit) = self.hits.get(self.sel) {
+                        let e = cat.entries[hit.idx];
+                        let id = cat.entry_id(&e);
+                        if e.is_editable() && !id.is_empty() {
+                            return UiEffect::Delete(id.to_owned());
+                        }
+                        self.notice = "Read-only entry cannot be deleted here".into();
+                        self.notice_is_err = true;
+                        return UiEffect::Redraw;
+                    }
+                    return if had_notice { UiEffect::Redraw } else { UiEffect::None };
+                }
+                if kp.ctrl() && (sym == b'y' as u32 || sym == b'Y' as u32) {
+                    if let Some(hit) = self.hits.get(self.sel) {
+                        if cat.entries[hit.idx].is_secret() {
+                            self.notice = "Refused: secrets never touch clipboard — press Enter to type directly".into();
+                            self.notice_is_err = true;
+                            return UiEffect::Redraw;
+                        }
+                        return UiEffect::Close(PostCloseAction::Copy(hit.idx));
+                    }
+                    return if had_notice { UiEffect::Redraw } else { UiEffect::None };
+                }
+                if !kp.ctrl() && !kp.alt() && !kp.logo() && (sym == XKB_KEY_RETURN || sym == XKB_KEY_KP_ENTER) {
+                    if let Some(hit) = self.hits.get(self.sel) {
+                        return UiEffect::Close(PostCloseAction::Expand(hit.idx));
+                    }
+                    self.start_new_prompt();
+                    return UiEffect::Redraw;
+                }
+                if sym == XKB_KEY_DOWN || (kp.ctrl() && (sym == b'n' as u32 || sym == b'j' as u32)) {
+                    if self.sel + 1 < self.hits.len() {
+                        self.sel += 1;
+                        self.clamp_list();
+                        return UiEffect::Redraw;
+                    }
+                    return if had_notice { UiEffect::Redraw } else { UiEffect::None };
+                }
+                if sym == XKB_KEY_UP || (kp.ctrl() && (sym == b'p' as u32 || sym == b'k' as u32)) {
+                    if self.sel > 0 {
+                        self.sel -= 1;
+                        self.clamp_list();
+                        return UiEffect::Redraw;
+                    }
+                    return if had_notice { UiEffect::Redraw } else { UiEffect::None };
+                }
+                match self.query.handle_key_single(&kp, clip, true) {
+                    EditEffect::TextChanged => {
+                        self.refilter(cat);
+                        UiEffect::Redraw
+                    }
+                    EditEffect::CursorMoved => UiEffect::Redraw,
+                    EditEffect::Unchanged => if had_notice { UiEffect::Redraw } else { UiEffect::None },
+                }
+            }
+            OverlayMode::Edit { field, draft } => {
+                if sym == XKB_KEY_ESCAPE {
+                    self.mode = OverlayMode::Browse { reveal_secret: false };
+                    return UiEffect::Redraw;
+                }
+                let save_now = (kp.ctrl() && (sym == b's' as u32 || sym == b'S' as u32 || sym == XKB_KEY_RETURN))
+                    || (kp.alt() && sym == XKB_KEY_RETURN);
+                if save_now {
+                    return match Self::build_save_request(draft, cat) {
+                        Ok(req) => UiEffect::Save(req),
+                        Err(e) => {
+                            self.notice = e;
+                            self.notice_is_err = true;
+                            UiEffect::Redraw
+                        }
+                    };
+                }
+                if sym == XKB_KEY_TAB || sym == XKB_KEY_ISO_LEFT_TAB {
+                    let rev = kp.shift() || sym == XKB_KEY_ISO_LEFT_TAB;
+                    *field = match (*field, rev) {
+                        (EditField::Body, false) => EditField::Triggers,
+                        (EditField::Triggers, false) => EditField::Tags,
+                        (EditField::Tags, false) => EditField::Body,
+                        (EditField::Body, true) => EditField::Tags,
+                        (EditField::Triggers, true) => EditField::Body,
+                        (EditField::Tags, true) => EditField::Triggers,
+                    };
+                    return UiEffect::Redraw;
+                }
+                if *field != EditField::Body
+                    && !kp.ctrl()
+                    && !kp.alt()
+                    && (sym == XKB_KEY_RETURN || sym == XKB_KEY_KP_ENTER)
+                {
+                    *field = match *field {
+                        EditField::Triggers => EditField::Tags,
+                        EditField::Tags | EditField::Body => EditField::Body,
+                    };
+                    return UiEffect::Redraw;
+                }
+                let eff = match *field {
+                    EditField::Body => draft.body.handle_key(&kp, BODY_W - 6.0, BODY_VIS_ROWS, clip, step_w),
+                    EditField::Triggers => draft.triggers.handle_key_single(&kp, clip, true),
+                    EditField::Tags => draft.tags.handle_key_single(&kp, clip, true),
+                };
+                if eff != EditEffect::Unchanged || had_notice {
+                    UiEffect::Redraw
+                } else {
+                    UiEffect::None
+                }
+            }
+        }
+    }
 }
 
 struct Engine {
@@ -446,15 +815,7 @@ struct Engine {
     wl: WaylandEngine,
     kbds: Vec<PhysKbd>,
 
-    hits: Vec<RankedHit>,
-    query: TextArea,
-    sel: usize,
-    scroll: usize,
-    focus: Focus,
-    draft: Draft,
-    reveal_secret: bool,
-    notice: String,
-    notice_is_err: bool,
+    ui: UiState,
     pending_popup_expand: Option<usize>,
     open_t0: Option<Instant>,
     bench_mode: bool,
@@ -539,145 +900,7 @@ impl Engine {
         if old_trigs != new_trigs {
             self.matcher = RollingMatcher::compile_catalog(&self.cat);
         }
-        self.draft.loaded_idx = None;
-        self.refilter();
-    }
-
-    fn refilter(&mut self) {
-        rank_entries(&self.cat, &self.query.text, &mut self.hits);
-        if self.sel >= self.hits.len() {
-            self.sel = 0;
-        }
-        self.scroll = 0;
-        if self.focus == Focus::Search && !self.draft.dirty {
-            self.sync_draft_from_selection(false);
-        }
-    }
-
-    fn sync_draft_from_selection(&mut self, force: bool) {
-        let want = self.hits.get(self.sel).map(|h| h.idx);
-        if !force && !self.draft.dirty && !self.draft.creating_new && want == self.draft.loaded_idx {
-            return;
-        }
-        self.draft.loaded_idx = want;
-        self.draft.dirty = false;
-        self.draft.creating_new = false;
-        if let Some(hit) = self.hits.get(self.sel) {
-            let e = self.cat.entries[hit.idx];
-            let id = self.cat.entry_id(&e);
-            self.draft.editing_id = (!id.is_empty()).then(|| id.to_owned());
-            self.draft.preserved_title = self.cat.str(e.summary).to_owned();
-            self.draft.read_only = !e.is_editable();
-            self.draft.is_secret = e.is_secret();
-            self.draft.word = e.left_word() && e.right_word();
-            self.draft.propagate_case = e.propagate_case();
-            let trigs: Vec<&str> = self.cat.entry_trigs(&e).iter().map(|&sp| self.cat.str(sp)).collect();
-            self.draft.triggers.set_text(&trigs.join(", "));
-            let tags: Vec<String> = self.cat.entry_tags(&e).iter().map(|&sp| format!("#{}", self.cat.str(sp))).collect();
-            self.draft.tags.set_text(&tags.join(" "));
-            if e.is_secret() {
-                self.draft.body.clear();
-            } else {
-                self.draft.body.set_text(self.cat.str(e.body));
-            }
-        } else {
-            self.draft = Draft::default();
-        }
-    }
-
-    fn start_new_prompt(&mut self) {
-        self.draft = Draft { creating_new: true, ..Draft::default() };
-        let mut init_trigs = Vec::new();
-        let mut init_tags = Vec::new();
-        for tok in self.query.text.split_whitespace() {
-            if let Some(t) = tok.strip_prefix('#') {
-                if !t.is_empty() {
-                    init_tags.push(format!("#{t}"));
-                }
-            } else if tok.starts_with(':') || tok.starts_with(';') {
-                init_trigs.push(tok);
-            }
-        }
-        if !init_trigs.is_empty() {
-            self.draft.triggers.set_text(&init_trigs.join(", "));
-        }
-        if !init_tags.is_empty() {
-            self.draft.tags.set_text(&init_tags.join(" "));
-        }
-        self.focus = if self.draft.triggers.text.is_empty() { Focus::Triggers } else { Focus::Body };
-        self.notice.clear();
-    }
-
-    fn save_draft(&mut self) {
-        if self.draft.read_only {
-            self.notice = "Entry is read-only".into();
-            self.notice_is_err = true;
-            return;
-        }
-        if self.draft.body.text.is_empty() {
-            self.notice = "Prompt text cannot be empty".into();
-            self.notice_is_err = true;
-            return;
-        }
-        let editing_id = self.draft.editing_id.as_deref();
-        let mut existing: HashSet<&str> = HashSet::new();
-        for e in &self.cat.entries {
-            if editing_id.is_some_and(|eid| self.cat.entry_id(e) == eid) {
-                continue;
-            }
-            for &sp in self.cat.entry_trigs(e) {
-                existing.insert(self.cat.str(sp));
-            }
-        }
-        let auto_cap = editing_id.is_none();
-        let triggers = match parse_triggers_input(&self.draft.triggers.text, &existing, auto_cap) {
-            Ok(t) => t,
-            Err(e) => {
-                self.notice = e;
-                self.notice_is_err = true;
-                return;
-            }
-        };
-        let tags = parse_tags_input(&self.draft.tags.text);
-        let derived_title = if !self.draft.preserved_title.is_empty() {
-            self.draft.preserved_title.clone()
-        } else {
-            collapse_ws(&self.draft.body.text).chars().take(80).collect()
-        };
-        let req = UpsertPrompt {
-            id: self.draft.editing_id.clone(),
-            title: derived_title,
-            triggers: triggers.clone(),
-            replace: self.draft.body.text.clone(),
-            tags,
-            word: self.draft.word,
-            propagate_case: self.draft.propagate_case,
-        };
-        match self.source.upsert(&req) {
-            Ok(saved_id) => {
-                let primary = triggers[0].clone();
-                self.draft.dirty = false;
-                self.focus = Focus::Search;
-                self.query.clear();
-                self.reload_catalog();
-                if let Some(pos) = self.hits.iter().position(|h| {
-                    let e = &self.cat.entries[h.idx];
-                    (!saved_id.is_empty() && self.cat.entry_id(e) == saved_id) || self.cat.primary(e) == primary
-                }) {
-                    self.sel = pos;
-                    if self.sel >= VISIBLE_ROWS {
-                        self.scroll = self.sel + 1 - VISIBLE_ROWS;
-                    }
-                }
-                self.sync_draft_from_selection(true);
-                self.notice = format!("Saved {primary} ({})", self.source.name());
-                self.notice_is_err = false;
-            }
-            Err(e) => {
-                self.notice = e;
-                self.notice_is_err = true;
-            }
-        }
+        self.ui.refilter(&self.cat);
     }
 
     fn ensure_fonts(&mut self) -> bool {
@@ -701,18 +924,9 @@ impl Engine {
             return Err("unable to open Super+E overlay: no readable system fonts".into());
         }
         self.open_t0 = Some(Instant::now());
-        self.query.clear();
-        self.sel = 0;
-        self.scroll = 0;
-        self.focus = Focus::Search;
-        self.draft.loaded_idx = None;
-        self.draft.dirty = false;
-        self.reveal_secret = false;
-        self.notice.clear();
-        self.notice_is_err = false;
+        self.ui.reset(&self.cat);
         self.pending_popup_expand = None;
         self.matcher.reset();
-        self.refilter();
         self.wl.open_overlay(W, H)
     }
 
@@ -726,10 +940,7 @@ impl Engine {
     fn close_popup(&mut self, action: PostCloseAction) {
         self.stop_repeat();
         self.dirty_frame = false;
-        self.reveal_secret = false;
-        self.focus = Focus::Search;
-        self.draft.loaded_idx = None;
-        self.draft.dirty = false;
+        self.ui.reset(&self.cat);
         self.wl.close_overlay();
         self.matcher.reset();
         match action {
@@ -775,81 +986,41 @@ impl Engine {
         let caret_bgra = [ACCENT[2], ACCENT[1], ACCENT[0], 255];
         c.fill_rrect_impl(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)), true);
 
-        // --- Top Search Bar (pixel-aligned integers) ---
-        let search_border = if self.focus == Focus::Search { (1.0, ACCENT) } else { (1.0, BORDER_DIM) };
-        c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 6.0, SURFACE, Some(search_border));
-        if self.query.text.is_empty() {
-            c.draw_line(fonts, 14.0, 27.0, 20.0, W as f32 - 52.0, FG_DIM, 0, FG_DIM, "Search…");
-            if self.focus == Focus::Search {
-                c.fill_rrect(23.0, 19.0, 2.0, 18.0, 0.0, caret_bgra, None);
-            }
-        } else {
-            c.draw_edit_line(
-                fonts,
-                14.0,
-                24.0,
-                20.0,
-                W as f32 - 48.0,
-                FG,
-                caret_bgra,
-                self.focus == Focus::Search,
-                &self.query,
-            );
-        }
+        let in_search = matches!(self.ui.mode, OverlayMode::Browse { .. });
+        let edit_state = match &self.ui.mode {
+            OverlayMode::Edit { field, draft } => Some((*field, draft.as_ref())),
+            OverlayMode::Browse { .. } => None,
+        };
 
-        // --- Left Column: Pure Trigger List (No `+ New` Row; In-Place Trigger Edit on Tab / Alt+N) ---
+        // --- Top Search Bar (pixel-aligned integers) ---
+        let search_border = if in_search { (1.0, ACCENT) } else { (1.0, BORDER_DIM) };
+        c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 6.0, SURFACE, Some(search_border));
+        c.draw_input(fonts, 14.0, 24.0, 20.0, W as f32 - 48.0, FG, caret_bgra, in_search, "Search…", &self.ui.query);
+
+        // --- Left Column: Pure Trigger List (In-Place Trigger Edit on Tab / Alt+N) ---
         let mut y = 56.0;
-        if self.draft.creating_new {
-            let border = (self.focus == Focus::Triggers).then_some((1.0, ACCENT));
-            c.fill_rrect(LEFT_X, y, LEFT_W, 28.0, 5.0, SURFACE_HI, border);
-            if self.draft.triggers.text.is_empty() {
-                c.draw_line(fonts, 14.0, LEFT_X + 10.0, y + 6.0, LEFT_W - 18.0, FG_DIM, 0, FG_DIM, ":trig");
-                if self.focus == Focus::Triggers {
-                    c.fill_rrect(LEFT_X + 9.0, y + 5.0, 2.0, 18.0, 0.0, caret_bgra, None);
-                }
-            } else {
-                c.draw_edit_line(
-                    fonts,
-                    14.0,
-                    LEFT_X + 10.0,
-                    y + 6.0,
-                    LEFT_W - 18.0,
-                    ACCENT,
-                    caret_bgra,
-                    self.focus == Focus::Triggers,
-                    &self.draft.triggers,
-                );
-            }
+        if let Some((field, draft)) = edit_state
+            && draft.creating_new
+        {
+            let active = field == EditField::Triggers;
+            c.fill_rrect(LEFT_X, y, LEFT_W, 28.0, 5.0, SURFACE_HI, active.then_some((1.0, ACCENT)));
+            c.draw_input(fonts, 14.0, LEFT_X + 10.0, y + 6.0, LEFT_W - 18.0, ACCENT, caret_bgra, active, ":trig", &draft.triggers);
         } else {
-            for row_i in self.scroll..self.hits.len().min(self.scroll + VISIBLE_ROWS) {
-                let selected = row_i == self.sel;
-                let editing_trig = selected && self.focus == Focus::Triggers;
+            for row_i in self.ui.scroll..self.ui.hits.len().min(self.ui.scroll + VISIBLE_ROWS) {
+                let selected = row_i == self.ui.sel;
+                let editing_trig = selected && edit_state.is_some_and(|(f, _)| f == EditField::Triggers);
                 if selected {
-                    let border = editing_trig.then_some((1.0, ACCENT));
-                    c.fill_rrect(LEFT_X, y, LEFT_W, 28.0, 5.0, SURFACE_HI, border);
+                    c.fill_rrect(LEFT_X, y, LEFT_W, 28.0, 5.0, SURFACE_HI, editing_trig.then_some((1.0, ACCENT)));
                     if !editing_trig {
                         c.fill_rrect(LEFT_X, y + 6.0, 2.0, 16.0, 1.0, caret_bgra, None);
                     }
                 }
-                if editing_trig {
-                    if self.draft.triggers.text.is_empty() {
-                        c.draw_line(fonts, 14.0, LEFT_X + 10.0, y + 6.0, LEFT_W - 18.0, FG_DIM, 0, FG_DIM, ":trig");
-                        c.fill_rrect(LEFT_X + 9.0, y + 5.0, 2.0, 18.0, 0.0, caret_bgra, None);
-                    } else {
-                        c.draw_edit_line(
-                            fonts,
-                            14.0,
-                            LEFT_X + 10.0,
-                            y + 6.0,
-                            LEFT_W - 18.0,
-                            ACCENT,
-                            caret_bgra,
-                            true,
-                            &self.draft.triggers,
-                        );
-                    }
+                if editing_trig
+                    && let Some((_, draft)) = edit_state
+                {
+                    c.draw_input(fonts, 14.0, LEFT_X + 10.0, y + 6.0, LEFT_W - 18.0, ACCENT, caret_bgra, true, ":trig", &draft.triggers);
                 } else {
-                    let hit = self.hits[row_i];
+                    let hit = self.ui.hits[row_i];
                     let ent = &self.cat.entries[hit.idx];
                     let (label, hi) = if ent.trig_count > 0 {
                         (self.cat.str(ent.disp_trig), hit.trig_hi)
@@ -861,72 +1032,88 @@ impl Engine {
                 }
                 y += 32.0;
             }
-            // Quiet 2px scrollbar when list exceeds visible rows.
-            if self.hits.len() > VISIBLE_ROWS {
+            if self.ui.hits.len() > VISIBLE_ROWS {
                 let track_h = 284.0f32;
-                let thumb_h = ((VISIBLE_ROWS as f32 / self.hits.len() as f32) * track_h).max(20.0);
-                let max_scroll = (self.hits.len() - VISIBLE_ROWS).max(1) as f32;
-                let thumb_y = 56.0 + (self.scroll as f32 / max_scroll) * (track_h - thumb_h);
+                let thumb_h = ((VISIBLE_ROWS as f32 / self.ui.hits.len() as f32) * track_h).max(20.0);
+                let max_scroll = (self.ui.hits.len() - VISIBLE_ROWS).max(1) as f32;
+                let thumb_y = 56.0 + (self.ui.scroll as f32 / max_scroll) * (track_h - thumb_h);
                 c.fill_rrect(LEFT_X + LEFT_W + 4.0, thumb_y.round(), 2.0, thumb_h.round(), 1.0, SCROLL_THUMB, None);
             }
         }
 
         // --- Right Pane: Pure Prompt Surface (`#tag` Quietly in Bottom-Right) ---
-        let body_active = self.focus == Focus::Body;
+        let body_active = edit_state.is_some_and(|(f, _)| f == EditField::Body);
         let card_border = if body_active { (1.0, ACCENT) } else { (1.0, BORDER_DIM) };
         c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, Some(card_border));
 
-        if self.draft.is_secret {
-            if self.reveal_secret
-                && let Some(hit) = self.hits.get(self.sel)
-            {
-                let exp = self.cat.expand_ephemeral(&self.cat.entries[hit.idx], CaseStyle::AsIs);
-                let mut tmp = TextArea::default();
-                tmp.set_text(&exp.text);
-                c.draw_textarea(fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, false, &tmp);
-            } else {
-                c.draw_line(fonts, 14.0, BODY_X, BODY_Y + 96.0, BODY_W, FG_DIM, 0, FG_DIM, "••••••••");
-            }
-        } else if self.draft.body.text.is_empty() && !body_active {
-            c.draw_line(fonts, BODY_FONT_PX, BODY_X, BODY_Y + 1.0, BODY_W, FG_DIM, 0, FG_DIM, "Prompt…");
-        } else {
-            let fg = if self.draft.read_only { FG_DIM } else { FG };
-            c.draw_textarea(
-                fonts,
-                BODY_X,
-                BODY_Y,
-                BODY_W,
-                BODY_H,
-                BODY_VIS_ROWS,
-                fg,
-                caret_bgra,
-                body_active,
-                &self.draft.body,
-            );
-        }
-
-        // Bottom-right `#tag` (integer-aligned, quiet when browsing, in-place editable pill on `Focus::Tags`)
         let tag_y = 320.0;
         let max_tag_w = 200.0f32;
-        if self.focus == Focus::Tags {
-            let tx = RIGHT_X + RIGHT_W - max_tag_w - 10.0;
-            c.fill_rrect(tx - 6.0, tag_y - 4.0, max_tag_w + 12.0, 22.0, 4.0, SURFACE_HI, Some((1.0, ACCENT)));
-            if self.draft.tags.text.is_empty() {
-                c.draw_line(fonts, 12.0, tx, tag_y, max_tag_w, FG_DIM, 0, FG_DIM, "#tag");
-                c.fill_rrect(tx - 1.0, tag_y - 1.0, 2.0, 15.0, 0.0, caret_bgra, None);
-            } else {
-                c.draw_edit_line(fonts, 12.0, tx, tag_y, max_tag_w, ACCENT_HI, caret_bgra, true, &self.draft.tags);
+        match &self.ui.mode {
+            OverlayMode::Edit { field, draft } => {
+                if draft.body.text.is_empty() && !body_active {
+                    c.draw_line(fonts, BODY_FONT_PX, BODY_X, BODY_Y + 1.0, BODY_W, FG_DIM, 0, FG_DIM, "Prompt…");
+                } else {
+                    c.draw_body_text(
+                        fonts,
+                        BODY_X,
+                        BODY_Y,
+                        BODY_W,
+                        BODY_H,
+                        BODY_VIS_ROWS,
+                        FG,
+                        caret_bgra,
+                        &draft.body.text,
+                        draft.body.scroll_row,
+                        body_active.then_some(&draft.body),
+                    );
+                }
+                if *field == EditField::Tags {
+                    let tx = RIGHT_X + RIGHT_W - max_tag_w - 10.0;
+                    c.fill_rrect(tx - 6.0, tag_y - 4.0, max_tag_w + 12.0, 22.0, 4.0, SURFACE_HI, Some((1.0, ACCENT)));
+                    c.draw_input(fonts, 12.0, tx, tag_y, max_tag_w, ACCENT_HI, caret_bgra, true, "#tag", &draft.tags);
+                } else if !draft.tags.text.is_empty() {
+                    let tw = fonts.measure_px(12.0, &draft.tags.text).min(max_tag_w).round();
+                    let tx = RIGHT_X + RIGHT_W - tw - 14.0;
+                    c.draw_line(fonts, 12.0, tx, tag_y, max_tag_w, ACCENT_HI, 0, ACCENT_HI, &draft.tags.text);
+                }
             }
-        } else if !self.draft.tags.text.is_empty() {
-            let tw = fonts.measure_px(12.0, &self.draft.tags.text).min(max_tag_w).round();
-            let tx = RIGHT_X + RIGHT_W - tw - 14.0;
-            let col = if self.draft.read_only { FG_DIM } else { ACCENT_HI };
-            c.draw_line(fonts, 12.0, tx, tag_y, max_tag_w, col, 0, col, &self.draft.tags.text);
+            OverlayMode::Browse { reveal_secret } => {
+                if let Some(hit) = self.ui.hits.get(self.ui.sel) {
+                    let ent = &self.cat.entries[hit.idx];
+                    if ent.is_secret() {
+                        if *reveal_secret {
+                            let exp = self.cat.expand_ephemeral(ent, CaseStyle::AsIs);
+                            c.draw_body_text(fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &exp.text, 0, None);
+                        } else {
+                            c.draw_line(fonts, 14.0, BODY_X, BODY_Y + 96.0, BODY_W, FG_DIM, 0, FG_DIM, "••••••••");
+                        }
+                    } else {
+                        let fg = if ent.is_editable() { FG } else { FG_DIM };
+                        c.draw_body_text(fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, fg, caret_bgra, self.cat.str(ent.body), 0, None);
+                    }
+                    if ent.tag_count > 0 {
+                        let mut tag_str = String::new();
+                        for (ti, &sp) in self.cat.entry_tags(ent).iter().enumerate() {
+                            if ti > 0 {
+                                tag_str.push(' ');
+                            }
+                            tag_str.push('#');
+                            tag_str.push_str(self.cat.str(sp));
+                        }
+                        let tw = fonts.measure_px(12.0, &tag_str).min(max_tag_w).round();
+                        let tx = RIGHT_X + RIGHT_W - tw - 14.0;
+                        let col = if ent.is_editable() { ACCENT_HI } else { FG_DIM };
+                        c.draw_line(fonts, 12.0, tx, tag_y, max_tag_w, col, 0, col, &tag_str);
+                    }
+                } else {
+                    c.draw_line(fonts, BODY_FONT_PX, BODY_X, BODY_Y + 1.0, BODY_W, FG_DIM, 0, FG_DIM, "Prompt…");
+                }
+            }
         }
 
         // Bottom-left toast ONLY when an explicit error or confirmation notice exists.
-        let toast = if !self.notice.is_empty() {
-            Some((self.notice.as_str(), if self.notice_is_err { URGENT } else { ACCENT_HI }))
+        let toast = if !self.ui.notice.is_empty() {
+            Some((self.ui.notice.as_str(), if self.ui.notice_is_err { URGENT } else { ACCENT_HI }))
         } else {
             self.cat.errors.first().map(|e| (e.as_str(), URGENT))
         };
@@ -944,190 +1131,30 @@ impl Engine {
     }
 
     fn handle_overlay_key(&mut self, kp: KeyPress) {
-        let had_notice = !self.notice.is_empty();
-        self.notice.clear();
-        self.notice_is_err = false;
-        let sym = kp.sym;
-
-        if kp.alt() && (sym == b'n' as u32 || sym == b'N' as u32) {
-            self.start_new_prompt();
-            self.dirty_frame = true;
-            return;
-        }
-        if kp.alt() && (sym == b'r' as u32 || sym == b'R' as u32) {
-            self.reveal_secret = !self.reveal_secret;
-            self.dirty_frame = true;
-            return;
-        }
-
-        match self.focus {
-            Focus::Search => {
-                if sym == XKB_KEY_ESCAPE || (kp.ctrl() && (sym == b'c' as u32 || sym == b'g' as u32)) {
-                    self.close_popup(PostCloseAction::None);
-                    return;
+        let fonts = self.fonts.as_deref();
+        let eff = self.ui.step(kp, &self.cat, &mut self.wl, |prev, ch| {
+            fonts.map_or(8.0, |fs| fs.char_step_px(BODY_FONT_PX, prev, ch))
+        });
+        match eff {
+            UiEffect::None => {}
+            UiEffect::Redraw => self.dirty_frame = true,
+            UiEffect::Close(act) => self.close_popup(act),
+            UiEffect::Save(req) => {
+                let primary = req.triggers[0].clone();
+                let res = self.source.upsert(&req);
+                if res.is_ok() {
+                    self.reload_catalog();
                 }
-                if sym == XKB_KEY_TAB || sym == XKB_KEY_ISO_LEFT_TAB {
-                    if self.hits.is_empty() {
-                        self.start_new_prompt();
-                    } else if self.draft.read_only {
-                        self.notice = if self.draft.is_secret {
-                            "SOPS secret is read-only (edit via sops)".into()
-                        } else {
-                            "Built-in read-only prompt".into()
-                        };
-                        self.notice_is_err = true;
-                    } else {
-                        self.focus = if kp.shift() || sym == XKB_KEY_ISO_LEFT_TAB {
-                            Focus::Tags
-                        } else {
-                            Focus::Body
-                        };
-                    }
-                    self.dirty_frame = true;
-                    return;
-                }
-                if kp.alt() && (sym == b'd' as u32 || sym == b'D' as u32) {
-                    if let Some(hit) = self.hits.get(self.sel) {
-                        let e = self.cat.entries[hit.idx];
-                        let id = self.cat.entry_id(&e).to_owned();
-                        if e.is_editable() && !id.is_empty() {
-                            match self.source.delete(&id) {
-                                Ok(()) => {
-                                    self.reload_catalog();
-                                    self.notice = "Deleted prompt".into();
-                                    self.notice_is_err = false;
-                                }
-                                Err(err) => {
-                                    self.notice = err;
-                                    self.notice_is_err = true;
-                                }
-                            }
-                        } else {
-                            self.notice = "Read-only entry cannot be deleted here".into();
-                            self.notice_is_err = true;
-                        }
-                        self.dirty_frame = true;
-                    }
-                    return;
-                }
-                if kp.ctrl() && (sym == b'y' as u32 || sym == b'Y' as u32) {
-                    if let Some(hit) = self.hits.get(self.sel) {
-                        if self.cat.entries[hit.idx].is_secret() {
-                            self.notice = "Refused: secrets never touch clipboard — press Enter to type directly".into();
-                            self.notice_is_err = true;
-                            self.dirty_frame = true;
-                        } else {
-                            self.close_popup(PostCloseAction::Copy(hit.idx));
-                        }
-                    }
-                    return;
-                }
-                if !kp.ctrl() && !kp.alt() && !kp.logo() && (sym == XKB_KEY_RETURN || sym == XKB_KEY_KP_ENTER) {
-                    if let Some(hit) = self.hits.get(self.sel) {
-                        self.close_popup(PostCloseAction::Expand(hit.idx));
-                    } else {
-                        self.start_new_prompt();
-                        self.dirty_frame = true;
-                    }
-                    return;
-                }
-                if sym == XKB_KEY_DOWN || (kp.ctrl() && (sym == b'n' as u32 || sym == b'j' as u32)) {
-                    if self.sel + 1 < self.hits.len() {
-                        self.sel += 1;
-                        if self.sel >= self.scroll + VISIBLE_ROWS {
-                            self.scroll = self.sel + 1 - VISIBLE_ROWS;
-                        }
-                        self.sync_draft_from_selection(false);
-                        self.dirty_frame = true;
-                    } else if had_notice {
-                        self.dirty_frame = true;
-                    }
-                    return;
-                }
-                if sym == XKB_KEY_UP || (kp.ctrl() && (sym == b'p' as u32 || sym == b'k' as u32)) {
-                    if self.sel > 0 {
-                        self.sel -= 1;
-                        if self.sel < self.scroll {
-                            self.scroll = self.sel;
-                        }
-                        self.sync_draft_from_selection(false);
-                        self.dirty_frame = true;
-                    } else if had_notice {
-                        self.dirty_frame = true;
-                    }
-                    return;
-                }
-                match self.query.handle_key_single(&kp, &mut self.wl, true) {
-                    EditEffect::TextChanged => {
-                        self.refilter();
-                        self.dirty_frame = true;
-                    }
-                    EditEffect::CursorMoved => self.dirty_frame = true,
-                    EditEffect::Unchanged if had_notice => self.dirty_frame = true,
-                    EditEffect::Unchanged => {}
-                }
+                self.ui.on_save_result(res, &primary, self.source.name(), &self.cat);
+                self.dirty_frame = true;
             }
-            Focus::Body | Focus::Triggers | Focus::Tags => {
-                if sym == XKB_KEY_ESCAPE {
-                    self.focus = Focus::Search;
-                    self.sync_draft_from_selection(true);
-                    self.dirty_frame = true;
-                    return;
+            UiEffect::Delete(id) => {
+                let res = self.source.delete(&id);
+                if res.is_ok() {
+                    self.reload_catalog();
                 }
-                let save_now = (kp.ctrl() && (sym == b's' as u32 || sym == b'S' as u32 || sym == XKB_KEY_RETURN))
-                    || (kp.alt() && sym == XKB_KEY_RETURN);
-                if save_now {
-                    self.save_draft();
-                    self.dirty_frame = true;
-                    return;
-                }
-                if sym == XKB_KEY_TAB || sym == XKB_KEY_ISO_LEFT_TAB {
-                    let rev = kp.shift() || sym == XKB_KEY_ISO_LEFT_TAB;
-                    self.focus = match (self.focus, rev) {
-                        (Focus::Body, false) => Focus::Triggers,
-                        (Focus::Triggers, false) => Focus::Tags,
-                        (Focus::Tags, false) => Focus::Search,
-                        (Focus::Body, true) => Focus::Search,
-                        (Focus::Triggers, true) => Focus::Body,
-                        (Focus::Tags, true) => Focus::Triggers,
-                        (Focus::Search, _) => Focus::Body,
-                    };
-                    self.dirty_frame = true;
-                    return;
-                }
-                if self.focus != Focus::Body
-                    && !kp.ctrl()
-                    && !kp.alt()
-                    && (sym == XKB_KEY_RETURN || sym == XKB_KEY_KP_ENTER)
-                {
-                    self.focus = match self.focus {
-                        Focus::Triggers => Focus::Tags,
-                        Focus::Tags => Focus::Body,
-                        _ => Focus::Body,
-                    };
-                    self.dirty_frame = true;
-                    return;
-                }
-                let eff = match self.focus {
-                    Focus::Body => {
-                        let fonts = self.fonts.as_deref();
-                        self.draft.body.handle_key(&kp, BODY_W - 6.0, BODY_VIS_ROWS, &mut self.wl, |prev, ch| {
-                            fonts.map_or(8.0, |fs| fs.char_step_px(BODY_FONT_PX, prev, ch))
-                        })
-                    }
-                    Focus::Triggers => self.draft.triggers.handle_key_single(&kp, &mut self.wl, true),
-                    Focus::Tags => self.draft.tags.handle_key_single(&kp, &mut self.wl, true),
-                    Focus::Search => EditEffect::Unchanged,
-                };
-                match eff {
-                    EditEffect::TextChanged => {
-                        self.draft.dirty = true;
-                        self.dirty_frame = true;
-                    }
-                    EditEffect::CursorMoved => self.dirty_frame = true,
-                    EditEffect::Unchanged if had_notice => self.dirty_frame = true,
-                    EditEffect::Unchanged => {}
-                }
+                self.ui.on_delete_result(res, &self.cat);
+                self.dirty_frame = true;
             }
         }
     }
@@ -1365,15 +1392,7 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
         fonts: None,
         wl,
         kbds,
-        hits: Vec::new(),
-        query: TextArea::default(),
-        sel: 0,
-        scroll: 0,
-        focus: Focus::Search,
-        draft: Draft::default(),
-        reveal_secret: false,
-        notice: String::new(),
-        notice_is_err: false,
+        ui: UiState::new(),
         pending_popup_expand: None,
         open_t0: None,
         bench_mode,
@@ -1382,7 +1401,7 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
         repeat_fd,
         held_repeat: None,
     };
-    eng.refilter();
+    eng.ui.refilter(&eng.cat);
 
     if !daemon_mode {
         eng.open_popup()?;
@@ -1806,8 +1825,10 @@ mod tests {
         });
         assert_eq!(inf_steps, 0, "End/INFINITY cursor lookup must not measure glyphs");
 
-        // Real system font fidelity: hmtx+GPOS wrap + fit_tail_start + full 624x356 frame render timing.
+        // Real system font fidelity: demand-driven load + hmtx/GPOS wrap + fit_tail_start + full 624x356 frame timing.
+        let fl_t0 = Instant::now();
         if let Ok(mut fs) = FontStack::load_system() {
+            let load_ms = fl_t0.elapsed().as_secs_f64() * 1000.0;
             let t0 = Instant::now();
             let flines = wrap_lines(&long, 456.0, |p, c| fs.char_step_px(14.0, p, c));
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1829,7 +1850,7 @@ mod tests {
                 c.fill_rrect_impl(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)), true);
                 c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 6.0, SURFACE, Some((1.0, ACCENT)));
                 c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, Some((1.0, ACCENT)));
-                c.draw_textarea(&mut fs, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, true, &ta);
+                c.draw_body_text(&mut fs, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &ta.text, ta.scroll_row, Some(&ta));
             }
             let ft0 = Instant::now();
             let f_iters = 100u32;
@@ -1838,12 +1859,186 @@ mod tests {
                 c.fill_rrect_impl(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)), true);
                 c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 6.0, SURFACE, Some((1.0, ACCENT)));
                 c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, Some((1.0, ACCENT)));
-                c.draw_textarea(&mut fs, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, true, &ta);
+                c.draw_body_text(&mut fs, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &ta.text, ta.scroll_row, Some(&ta));
             }
             let frame_ms = ft0.elapsed().as_secs_f64() * 1000.0 / f_iters as f64;
-            eprintln!("REAL_FONT_WRAP_1092_CHARS_MS={elapsed_ms:.4}  STEADY_FULL_FRAME_MS={frame_ms:.4}");
+            eprintln!("FONT_LOAD_MS={load_ms:.3}  REAL_FONT_WRAP_1092_CHARS_MS={elapsed_ms:.4}  STEADY_FULL_FRAME_MS={frame_ms:.4}");
             assert!(frame_ms < 2.0, "steady full-frame render took {frame_ms:.3} ms (expected < 2 ms)");
         }
+    }
+
+    #[test]
+    fn ui_state_machine_invariants() {
+        struct MemClip(Option<Vec<u8>>);
+        impl Clipboard for MemClip {
+            fn read(&mut self) -> Option<Vec<u8>> {
+                self.0.clone()
+            }
+            fn write(&mut self, bytes: Vec<u8>) {
+                self.0 = Some(bytes);
+            }
+        }
+
+        let mut recs: Vec<crate::source::SourceRecord> = (0..12)
+            .map(|i| crate::source::SourceRecord {
+                id: Some(format!("note/edit-{i}")),
+                title: format!("Editable prompt {i}"),
+                triggers: vec![format!(":e{i}")],
+                replace: ZeroStr::new(format!("Editable body line {i} for popup UI verification.")),
+                tags: vec!["work".into()],
+                word: false,
+                left_word: false,
+                right_word: false,
+                propagate_case: false,
+                editable: true,
+                secret: None,
+            })
+            .collect();
+        recs.push(crate::source::SourceRecord {
+            id: None,
+            title: "Read-only built-in".into(),
+            triggers: vec![":ro".into()],
+            replace: ZeroStr::new("Immutable text".into()),
+            tags: vec!["sys".into()],
+            word: false,
+            left_word: false,
+            right_word: false,
+            propagate_case: false,
+            editable: false,
+            secret: None,
+        });
+        recs.push(crate::source::SourceRecord {
+            id: None,
+            title: "Secret token".into(),
+            triggers: vec![":sec".into()],
+            replace: ZeroStr::new(String::new()),
+            tags: vec!["secret".into()],
+            word: false,
+            left_word: false,
+            right_word: false,
+            propagate_case: false,
+            editable: false,
+            secret: Some((PathBuf::from("/nonexistent/sec.yml"), 0)),
+        });
+        let cat = Catalog::from_records(recs, Vec::new());
+        let mut ui = UiState::new();
+        ui.reset(&cat);
+        let mut clip = MemClip(Some(b"pasted".to_vec()));
+        let key = KeyPress::synth_key;
+
+        // 1. Secret safety: Ctrl+Y refuses clipboard copy; Tab refuses edit; Alt+D refuses delete; Alt+R toggles reveal.
+        for ch in [":", "s", "e", "c"] {
+            let _ = ui.step(key(ch.as_bytes()[0] as u32, 0, ch), &cat, &mut clip, |_, _| 7.5);
+        }
+        assert_eq!(ui.hits.len(), 1);
+        assert!(cat.entries[ui.hits[0].idx].is_secret());
+        assert!(matches!(ui.step(key(b'y' as u32, 1, ""), &cat, &mut clip, |_, _| 7.5), UiEffect::Redraw));
+        assert!(ui.notice_is_err && ui.notice.contains("Refused"));
+        assert!(matches!(ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_, _| 7.5), UiEffect::Redraw));
+        assert!(matches!(ui.mode, OverlayMode::Browse { .. }), "secret must NEVER enter Edit mode");
+        assert!(matches!(ui.step(key(b'd' as u32, 2, ""), &cat, &mut clip, |_, _| 7.5), UiEffect::Redraw));
+        let _ = ui.step(key(b'r' as u32, 2, ""), &cat, &mut clip, |_, _| 7.5);
+        assert!(matches!(ui.mode, OverlayMode::Browse { reveal_secret: true }));
+
+        // 2. Editable entry: Tab enters Edit(Body), cycles Body->Triggers->Tags->Body, survives refilter, Esc reverts cleanly.
+        ui.reset(&cat);
+        assert!(cat.entries[ui.hits[0].idx].is_editable());
+        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Body, .. }));
+        let _ = ui.step(key(b'!' as u32, 0, "!"), &cat, &mut clip, |_, _| 7.5);
+        ui.refilter(&cat); // Background catalog reload mid-edit must preserve in-progress draft verbatim!
+        assert!(
+            matches!(&ui.mode, OverlayMode::Edit { draft, .. } if draft.body.text.ends_with('!')),
+            "background reload clobbered active EditDraft"
+        );
+        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Triggers, .. }));
+        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Tags, .. }));
+        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Body, .. }));
+        let _ = ui.step(key(XKB_KEY_ESCAPE, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        assert!(matches!(ui.mode, OverlayMode::Browse { .. }));
+
+        // 3. New prompt from empty search + save failure keeps Edit open + save success returns to Browse.
+        ui.reset(&cat);
+        for ch in [":", "z", "z", " ", "#", "n", "e", "w"] {
+            let _ = ui.step(key(ch.as_bytes()[0] as u32, 0, ch), &cat, &mut clip, |_, _| 7.5);
+        }
+        assert!(ui.hits.is_empty());
+        let _ = ui.step(key(XKB_KEY_RETURN, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        assert!(matches!(&ui.mode, OverlayMode::Edit { field: EditField::Body, draft } if draft.creating_new && draft.triggers.text == ":zz" && draft.tags.text == "#new"));
+        // Empty body refuses save
+        assert!(matches!(ui.step(key(b's' as u32, 1, ""), &cat, &mut clip, |_, _| 7.5), UiEffect::Redraw));
+        assert!(ui.notice_is_err);
+        let _ = ui.step(key(b'x' as u32, 0, "x"), &cat, &mut clip, |_, _| 7.5);
+        let eff = ui.step(key(b's' as u32, 1, ""), &cat, &mut clip, |_, _| 7.5);
+        let UiEffect::Save(req) = eff else { panic!("expected UiEffect::Save") };
+        assert_eq!(req.triggers, vec![":zz", ":Zz"]);
+        assert_eq!(req.tags, vec!["new"]);
+        ui.on_save_result(Err("disk full".into()), ":zz", "test", &cat);
+        assert!(matches!(ui.mode, OverlayMode::Edit { .. }) && ui.notice_is_err);
+        ui.on_save_result(Ok(String::new()), ":e0", "test", &cat);
+        assert!(matches!(ui.mode, OverlayMode::Browse { .. }) && !ui.notice_is_err);
+
+        // 4. 5,000-step randomized fuzz walk enforcing all UI safety & scroll invariants at every step.
+        let keys = [
+            key(XKB_KEY_DOWN, 0, ""),
+            key(XKB_KEY_UP, 0, ""),
+            key(XKB_KEY_TAB, 0, ""),
+            key(XKB_KEY_ISO_LEFT_TAB, 4, ""),
+            key(XKB_KEY_ESCAPE, 0, ""),
+            key(XKB_KEY_RETURN, 0, ""),
+            key(XKB_KEY_BACKSPACE, 0, ""),
+            key(b'n' as u32, 2, ""),
+            key(b'r' as u32, 2, ""),
+            key(b'd' as u32, 2, ""),
+            key(b'y' as u32, 1, ""),
+            key(b's' as u32, 1, ""),
+            key(b'a' as u32, 1, ""),
+            key(b'v' as u32, 1, ""),
+            key(b':' as u32, 0, ":"),
+            key(b'e' as u32, 0, "e"),
+            key(b's' as u32, 0, "s"),
+            key(b'c' as u32, 0, "c"),
+            key(b' ' as u32, 0, " "),
+        ];
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        for _ in 0..5_000 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let kp = keys[(rng as usize) % keys.len()];
+            match ui.step(kp, &cat, &mut clip, |_, _| 7.5) {
+                UiEffect::Close(PostCloseAction::Copy(idx)) => {
+                    assert!(!cat.entries[idx].is_secret(), "INVARIANT BROKEN: secret copied to clipboard");
+                }
+                UiEffect::Delete(id) => {
+                    assert!(
+                        cat.entries.iter().any(|e| cat.entry_id(e) == id && e.is_editable()),
+                        "INVARIANT BROKEN: delete emitted for non-editable entry {id}"
+                    );
+                }
+                UiEffect::Close(_) => ui.reset(&cat),
+                _ => {}
+            }
+            if !ui.hits.is_empty() {
+                assert!(ui.sel < ui.hits.len());
+                assert!(ui.scroll <= ui.hits.len().saturating_sub(VISIBLE_ROWS));
+                assert!(ui.sel >= ui.scroll && ui.sel < ui.scroll + VISIBLE_ROWS);
+            } else {
+                assert_eq!((ui.sel, ui.scroll), (0, 0));
+            }
+            if let OverlayMode::Edit { draft, .. } = &ui.mode
+                && let Some(eid) = &draft.editing_id
+            {
+                assert!(
+                    cat.entries.iter().any(|e| cat.entry_id(e) == eid && e.is_editable()),
+                    "INVARIANT BROKEN: Edit mode entered for non-editable/secret entry"
+                );
+            }
+        }
+        println!("PASS: Pure UiState::step invariants + secret guards + 5,000-step randomized fuzz walk");
     }
 
     #[test]
@@ -2428,7 +2623,6 @@ mod tests {
                     left_word: false,
                     right_word: false,
                     propagate_case: false,
-                    date_vars: Vec::new(),
                     editable: true,
                     secret: None,
                 })

@@ -18,7 +18,6 @@ pub struct SourceRecord {
     pub left_word: bool,
     pub right_word: bool,
     pub propagate_case: bool,
-    pub date_vars: Vec<(String, String)>,
     pub editable: bool,
     pub secret: Option<(PathBuf, u16)>,
 }
@@ -253,7 +252,6 @@ pub fn parse_ptt_prompt_rows(raw: &str) -> Result<Vec<SourceRecord>, String> {
             left_word: word,
             right_word: word,
             propagate_case,
-            date_vars: Vec::new(),
             editable: true,
             secret: None,
         });
@@ -514,20 +512,6 @@ impl YamlPromptSource {
             yml.push_str("    replace: ");
             json_escape(&m.replace, &mut yml);
             yml.push('\n');
-            if !m.date_vars.is_empty() {
-                yml.push_str("    vars: [");
-                for (vi, (vn, vf)) in m.date_vars.iter().enumerate() {
-                    if vi > 0 {
-                        yml.push_str(", ");
-                    }
-                    yml.push_str("{name: ");
-                    json_escape(vn, &mut yml);
-                    yml.push_str(", type: \"date\", params: {format: ");
-                    json_escape(vf, &mut yml);
-                    yml.push_str("}}");
-                }
-                yml.push_str("]\n");
-            }
         }
 
         let fname = file.file_name().and_then(|n| n.to_str()).unwrap_or("prompts.yml");
@@ -618,7 +602,6 @@ impl PromptSource for YamlPromptSource {
                     left_word: m.left_word,
                     right_word: m.right_word,
                     propagate_case: m.propagate_case,
-                    date_vars: m.date_vars,
                     editable: is_editable,
                     secret: None,
                 });
@@ -648,7 +631,6 @@ impl PromptSource for YamlPromptSource {
             left_word: req.word,
             right_word: req.word,
             propagate_case: req.propagate_case,
-            date_vars: Vec::new(),
         };
         let new_idx = if let Some(idx) = edit_idx
             && idx < ms.len()
@@ -810,7 +792,6 @@ impl SopsSecretSource {
                     left_word: m.left_word,
                     right_word: m.right_word,
                     propagate_case: m.propagate_case,
-                    date_vars: m.date_vars,
                     editable: false,
                     secret: Some((real.clone(), u16::try_from(ord).unwrap_or(u16::MAX))),
                 });

@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
 use std::fs;
@@ -42,7 +43,7 @@ pub struct FontFace {
     adv_units: Vec<u16>,
     ascii_gid: [u16; 128],
     ascii_adv: [u16; 128],
-    ascii_kern: Box<[i16; 96 * 96]>,
+    ascii_kern: Option<Box<[i16; 96 * 96]>>,
     pub inv_upm: f32,
     pub ascent: f32,
 }
@@ -60,7 +61,7 @@ pub struct GlyphSlot {
 
 pub struct FontStack {
     pub sans: FontFace,
-    pub fallback: Option<FontFace>,
+    fallback: OnceCell<Option<FontFace>>,
     slots: Vec<GlyphSlot>,
     alpha_arena: Vec<u8>,
 }
@@ -78,7 +79,7 @@ impl FontFace {
         buf
     }
 
-    pub fn open(path: &Path) -> Option<Self> {
+    pub fn open(path: &Path, bake_kern: bool) -> Option<Self> {
         let cs = CString::new(path.to_str()?).ok()?;
         let (mut upm, mut asc, mut has_kern) = (1000i32, 800i32, 0i32);
         let ft = unsafe { br_ft_open_face(cs.as_ptr(), &mut upm, &mut asc, &mut has_kern) };
@@ -101,24 +102,29 @@ impl FontFace {
             ascii_gid[cp] = gid;
             ascii_adv[cp] = adv_units.get(gid as usize).copied().unwrap_or(fallback_adv);
         }
-        let gpos = Self::load_table(ft, *b"GPOS");
-        let (mut ascii_kern, has_gpos_kern) = Self::bake_gpos_ascii_kern(&gpos, &ascii_gid);
-        drop(gpos);
-        if !has_gpos_kern && has_kern != 0 {
-            for l in 0..96usize {
-                let lg = ascii_gid[l + 32] as u32;
-                if lg == 0 {
-                    continue;
-                }
-                for r in 0..96usize {
-                    let rg = ascii_gid[r + 32] as u32;
-                    if rg != 0 {
-                        let k = unsafe { br_ft_legacy_kern_u(ft, lg, rg) };
-                        ascii_kern[l * 96 + r] = k.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let ascii_kern = if bake_kern {
+            let gpos = Self::load_table(ft, *b"GPOS");
+            let (mut tbl, has_gpos_kern) = Self::bake_gpos_ascii_kern(&gpos, &ascii_gid);
+            drop(gpos);
+            if !has_gpos_kern && has_kern != 0 {
+                for l in 0..96usize {
+                    let lg = ascii_gid[l + 32] as u32;
+                    if lg == 0 {
+                        continue;
+                    }
+                    for r in 0..96usize {
+                        let rg = ascii_gid[r + 32] as u32;
+                        if rg != 0 {
+                            let k = unsafe { br_ft_legacy_kern_u(ft, lg, rg) };
+                            tbl[l * 96 + r] = k.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                        }
                     }
                 }
             }
-        }
+            Some(tbl)
+        } else {
+            None
+        };
         Some(Self {
             ft,
             adv_units,
@@ -354,9 +360,10 @@ impl FontFace {
 
     #[inline(always)]
     pub fn ascii_kern_units(&self, prev: char, ch: char) -> i32 {
+        let Some(ref tbl) = self.ascii_kern else { return 0 };
         let (a, b) = (prev as u32, ch as u32);
         if (32..128).contains(&a) && (32..128).contains(&b) {
-            self.ascii_kern[(a - 32) as usize * 96 + (b - 32) as usize] as i32
+            tbl[(a - 32) as usize * 96 + (b - 32) as usize] as i32
         } else {
             0
         }
@@ -375,7 +382,7 @@ impl Drop for FontFace {
 }
 
 impl FontStack {
-    pub fn load_system() -> Result<Self, String> {
+    fn scan_font_files(short_circuit: Option<&[&str]>) -> Vec<PathBuf> {
         let mut stack: Vec<PathBuf> = Vec::new();
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
             stack.push(PathBuf::from(xdg).join("fonts"));
@@ -429,52 +436,77 @@ impl FontStack {
                         .and_then(|x| x.to_str())
                         .is_some_and(|ext| matches!(ext, "otf" | "ttf" | "ttc" | "OTF" | "TTF" | "TTC"))
                     {
+                        if let Some(targets) = short_circuit
+                            && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| targets.contains(&n))
+                        {
+                            return vec![p];
+                        }
                         files.push(p);
                     }
                 }
             }
         }
         files.sort();
+        files
+    }
 
-        let open_first = |names: &[&str]| -> Option<FontFace> {
-            names.iter().find_map(|&want| {
-                files
-                    .iter()
-                    .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(want))
-                    .and_then(|p| FontFace::open(p))
-            })
-        };
-        let open_any_substr = |kw: &str| -> Option<FontFace> {
-            let kw_lc = kw.to_ascii_lowercase();
+    fn discover_fallback() -> Option<FontFace> {
+        if let Some(p) = std::env::var_os("BREV_FALLBACK_FONT").filter(|v| !v.is_empty())
+            && let Some(face) = FontFace::open(&PathBuf::from(p), false)
+        {
+            return Some(face);
+        }
+        let targets = ["DejaVuSans.ttf", "NotoSans-Regular.ttf", "FreeSans.ttf"];
+        let files = Self::scan_font_files(Some(&targets));
+        targets.iter().find_map(|&want| {
             files
                 .iter()
-                .find(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.to_ascii_lowercase().contains(&kw_lc))
+                .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(want))
+                .and_then(|p| FontFace::open(p, false))
+        })
+    }
+
+    pub fn load_system() -> Result<Self, String> {
+        let sans = std::env::var_os("BREV_FONT")
+            .filter(|v| !v.is_empty())
+            .and_then(|p| FontFace::open(&PathBuf::from(p), true))
+            .or_else(|| {
+                let files = Self::scan_font_files(Some(&["IBMPlexSans-Regular.otf", "IBMPlexSans-Regular.ttf"]));
+                let open_first = |names: &[&str]| -> Option<FontFace> {
+                    names.iter().find_map(|&want| {
+                        files
+                            .iter()
+                            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(want))
+                            .and_then(|p| FontFace::open(p, true))
+                    })
+                };
+                open_first(&[
+                    "IBMPlexSans-Regular.otf",
+                    "IBMPlexSans-Regular.ttf",
+                    "Inter-Regular.otf",
+                    "Inter-Regular.ttf",
+                    "InterVariable.ttf",
+                    "NotoSans-Regular.ttf",
+                    "DejaVuSans.ttf",
+                    "LiberationSans-Regular.ttf",
+                ])
+                .or_else(|| {
+                    files
+                        .iter()
+                        .find(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.to_ascii_lowercase().contains("sans"))
+                        })
+                        .and_then(|p| FontFace::open(p, true))
                 })
-                .and_then(|p| FontFace::open(p))
-        };
-
-        let sans = open_first(&[
-            "IBMPlexSans-Regular.otf",
-            "IBMPlexSans-Regular.ttf",
-            "Inter-Regular.otf",
-            "Inter-Regular.ttf",
-            "InterVariable.ttf",
-            "NotoSans-Regular.ttf",
-            "DejaVuSans.ttf",
-            "LiberationSans-Regular.ttf",
-        ])
-        .or_else(|| open_any_substr("sans"))
-        .or_else(|| files.iter().find_map(|p| FontFace::open(p)))
-        .ok_or_else(|| "FreeType unavailable or no system fonts found".to_owned())?;
-
-        let fallback = open_first(&["DejaVuSans.ttf", "NotoSans-Regular.ttf", "FreeSans.ttf"]);
+                .or_else(|| files.iter().find_map(|p| FontFace::open(p, true)))
+            })
+            .ok_or_else(|| "FreeType unavailable or no system fonts found".to_owned())?;
 
         Ok(Self {
             sans,
-            fallback,
+            fallback: OnceCell::new(),
             slots: vec![GlyphSlot::default(); 4096],
             alpha_arena: Vec::with_capacity(64 * 1024),
         })
@@ -486,7 +518,7 @@ impl FontStack {
         if gid != 0 {
             return (0, &self.sans, gid);
         }
-        if let Some(fb) = &self.fallback {
+        if let Some(fb) = self.fallback.get_or_init(Self::discover_fallback).as_ref() {
             let fgid = fb.glyph_id(ch);
             if fgid != 0 {
                 return (1, fb, fgid);

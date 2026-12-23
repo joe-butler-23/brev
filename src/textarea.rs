@@ -1,9 +1,14 @@
 use std::ops::Range;
 
 use crate::wayland::{
-    KeyPress, WaylandEngine, XKB_KEY_BACKSPACE, XKB_KEY_DELETE, XKB_KEY_DOWN, XKB_KEY_END, XKB_KEY_HOME,
-    XKB_KEY_KP_ENTER, XKB_KEY_LEFT, XKB_KEY_PAGE_DOWN, XKB_KEY_PAGE_UP, XKB_KEY_RETURN, XKB_KEY_RIGHT, XKB_KEY_UP,
+    KeyPress, XKB_KEY_BACKSPACE, XKB_KEY_DELETE, XKB_KEY_DOWN, XKB_KEY_END, XKB_KEY_HOME, XKB_KEY_KP_ENTER,
+    XKB_KEY_LEFT, XKB_KEY_PAGE_DOWN, XKB_KEY_PAGE_UP, XKB_KEY_RETURN, XKB_KEY_RIGHT, XKB_KEY_UP,
 };
+
+pub trait Clipboard {
+    fn read(&mut self) -> Option<Vec<u8>>;
+    fn write(&mut self, bytes: Vec<u8>);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EditEffect {
@@ -284,14 +289,14 @@ impl TextArea {
         self.clamp_scroll(row, lines.len(), vis_rows);
     }
 
-    pub fn handle_key_single(&mut self, kp: &KeyPress, wl: &mut WaylandEngine, collapse_paste: bool) -> EditEffect {
+    pub fn handle_key_single(&mut self, kp: &KeyPress, clip: &mut impl Clipboard, collapse_paste: bool) -> EditEffect {
         let sym = kp.sym;
         if matches!(sym, XKB_KEY_UP | XKB_KEY_DOWN | XKB_KEY_PAGE_UP | XKB_KEY_PAGE_DOWN | XKB_KEY_RETURN | XKB_KEY_KP_ENTER) {
             return EditEffect::Unchanged;
         }
         if kp.ctrl() && (sym == b'v' as u32 || sym == b'V' as u32) {
-            if let Some(clip) = wl.read_clipboard() {
-                let s = String::from_utf8_lossy(&clip);
+            if let Some(raw) = clip.read() {
+                let s = String::from_utf8_lossy(&raw);
                 if collapse_paste {
                     let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
                     self.insert_str(&flat);
@@ -302,7 +307,7 @@ impl TextArea {
             }
             return EditEffect::Unchanged;
         }
-        self.handle_key(kp, f32::INFINITY, 1, wl, |_, _| 1.0)
+        self.handle_key(kp, f32::INFINITY, 1, clip, |_, _| 1.0)
     }
 
     pub fn handle_key(
@@ -310,7 +315,7 @@ impl TextArea {
         kp: &KeyPress,
         max_w: f32,
         vis_rows: usize,
-        wl: &mut WaylandEngine,
+        clip: &mut impl Clipboard,
         mut step_w: impl FnMut(Option<char>, char) -> f32,
     ) -> EditEffect {
         let sym = kp.sym;
@@ -330,13 +335,13 @@ impl TextArea {
                 &self.text[..]
             };
             if !slice.is_empty() {
-                wl.set_clipboard(slice.as_bytes().to_vec());
+                clip.write(slice.as_bytes().to_vec());
             }
             return EditEffect::Unchanged;
         }
         if kp.ctrl() && (sym == b'x' as u32 || sym == b'X' as u32) {
             if let Some((a, b)) = self.selection() {
-                wl.set_clipboard(self.text.as_bytes()[a..b].to_vec());
+                clip.write(self.text.as_bytes()[a..b].to_vec());
                 self.delete_selection();
                 self.ensure_cursor_visible(max_w, vis_rows, step_w);
                 return EditEffect::TextChanged;
@@ -344,8 +349,8 @@ impl TextArea {
             return EditEffect::Unchanged;
         }
         if kp.ctrl() && (sym == b'v' as u32 || sym == b'V' as u32) {
-            if let Some(clip) = wl.read_clipboard() {
-                let s = String::from_utf8_lossy(&clip);
+            if let Some(raw) = clip.read() {
+                let s = String::from_utf8_lossy(&raw);
                 self.insert_str(&s);
                 self.ensure_cursor_visible(max_w, vis_rows, step_w);
                 return EditEffect::TextChanged;

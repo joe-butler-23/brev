@@ -134,8 +134,6 @@ pub struct Entry {
     pub trig_count: u16,
     pub tag_start: u32,
     pub tag_count: u16,
-    pub var_start: u32,
-    pub var_count: u16,
     pub secret_file: u16,
     pub secret_ordinal: u16,
     pub flags: u8,
@@ -172,7 +170,6 @@ pub struct Catalog {
     arena: Vec<u8>,
     pub trigs: Vec<Span>,
     pub tags: Vec<Span>,
-    pub vars: Vec<(Span, Span)>,
     pub secret_files: Vec<PathBuf>,
     pub entries: Vec<Entry>,
     pub errors: Vec<String>,
@@ -269,7 +266,6 @@ impl Catalog {
             arena: Vec::with_capacity(8192),
             trigs: Vec::with_capacity(records.len() * 2),
             tags: Vec::with_capacity(records.len() * 2),
-            vars: Vec::new(),
             secret_files: Vec::new(),
             entries: Vec::with_capacity(records.len()),
             errors,
@@ -329,14 +325,6 @@ impl Catalog {
                 cat.tags.push(sp);
             }
 
-            let var_start = u32::try_from(cat.vars.len()).expect("too many vars");
-            let var_count = u16::try_from(rec.date_vars.len()).unwrap_or(u16::MAX);
-            for (vn, vf) in rec.date_vars.iter().take(var_count as usize) {
-                let ph = cat.push_str(&format!("{{{{{vn}}}}}"));
-                let fm = cat.push_str(vf);
-                cat.vars.push((ph, fm));
-            }
-
             let lbl = collapse_ws(&rec.title);
             let lbl_clean = lbl.strip_suffix('.').unwrap_or(&lbl);
             let tags_joined = clean_tags.join(" ");
@@ -376,8 +364,6 @@ impl Catalog {
                 trig_count,
                 tag_start,
                 tag_count,
-                var_start,
-                var_count,
                 secret_file: sec_idx,
                 secret_ordinal: sec_ord,
                 flags,
@@ -409,21 +395,6 @@ impl Catalog {
         } else {
             ZeroStr::new(self.str(e.body).to_owned())
         };
-
-        if e.var_count > 0 {
-            let vs = e.var_start as usize;
-            for &(ph_sp, fmt_sp) in &self.vars[vs..vs + e.var_count as usize] {
-                if let Ok(cfmt) = CString::new(self.str(fmt_sp)) {
-                    let mut buf = [0i8; 128];
-                    let n = unsafe { br_strftime_now(cfmt.as_ptr(), buf.as_mut_ptr(), buf.len()) };
-                    if n > 0 {
-                        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
-                        let val = String::from_utf8_lossy(bytes);
-                        cur = ZeroStr::new(cur.replace(self.str(ph_sp), &val));
-                    }
-                }
-            }
-        }
 
         if let Some(inlined) = expand_inline_dates(&cur) {
             cur = ZeroStr::new(inlined);
@@ -483,7 +454,6 @@ pub struct ParsedMatch {
     pub left_word: bool,
     pub right_word: bool,
     pub propagate_case: bool,
-    pub date_vars: Vec<(String, String)>,
 }
 
 /// Pre-folds RFC 8259 JSON UTF-16 surrogate pairs (`\uD83D\uDE00`, emitted by `jq`) into YAML 1.2 `\U0001F600`.
@@ -624,35 +594,6 @@ pub fn parse_yaml_node(raw: &str) -> Result<Option<YNode>, String> {
     next_node(&mut parser, false, false, 0)
 }
 
-fn extract_date_vars(seq: Vec<YNode>) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for vv in seq {
-        let YNode::Map(vp) = vv else { continue };
-        let (mut vn, mut vt) = (String::new(), String::new());
-        let mut vf = String::from("%Y-%m-%d");
-        for (vk, vval) in vp {
-            match (&*vk, vval) {
-                ("name", YNode::Str(mut s)) => vn = s.take_string(),
-                ("type", YNode::Str(mut s)) => vt = s.take_string(),
-                ("params", YNode::Map(pp)) => {
-                    for (pk, pv) in pp {
-                        if &*pk == "format"
-                            && let YNode::Str(mut s) = pv
-                        {
-                            vf = s.take_string();
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !vn.is_empty() && vt == "date" && !vf.is_empty() {
-            out.push((vn, vf));
-        }
-    }
-    out
-}
-
 #[inline]
 pub fn parse_bool(s: &str) -> bool {
     matches!(s.trim(), "true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "1")
@@ -677,12 +618,10 @@ pub fn parse_matches_doc(raw: &str, skip_replace: bool, strict: bool) -> Result<
             continue;
         };
 
-        let mut global_date_vars: Vec<(String, String)> = Vec::new();
         let mut match_seqs: Vec<Vec<YNode>> = Vec::new();
 
         for (k, v) in top {
             match (&*k, v) {
-                ("global_vars", YNode::Seq(gvs)) => global_date_vars.extend(extract_date_vars(gvs)),
                 ("matches", YNode::Seq(ms)) => {
                     found_matches_key = true;
                     match_seqs.push(ms);
@@ -709,7 +648,6 @@ pub fn parse_matches_doc(raw: &str, skip_replace: bool, strict: bool) -> Result<
                     left_word: false,
                     right_word: false,
                     propagate_case: false,
-                    date_vars: global_date_vars.clone(),
                 };
                 for (mk, mv) in mp {
                     match (&*mk, mv) {
@@ -750,15 +688,6 @@ pub fn parse_matches_doc(raw: &str, skip_replace: bool, strict: bool) -> Result<
                         ("left_word", YNode::Str(s)) if parse_bool(&s) => pm.left_word = true,
                         ("right_word", YNode::Str(s)) if parse_bool(&s) => pm.right_word = true,
                         ("propagate_case", YNode::Str(s)) if parse_bool(&s) => pm.propagate_case = true,
-                        ("vars", YNode::Seq(vs)) => {
-                            for (vn, vf) in extract_date_vars(vs) {
-                                if let Some(slot) = pm.date_vars.iter_mut().find(|(n, _)| n == &vn) {
-                                    slot.1 = vf;
-                                } else {
-                                    pm.date_vars.push((vn, vf));
-                                }
-                            }
-                        }
                         _ => {}
                     }
                 }

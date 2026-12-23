@@ -102,6 +102,15 @@ pub struct KeyPress {
 }
 
 impl KeyPress {
+    #[cfg(test)]
+    pub fn synth_key(sym: u32, mods: u8, text: &str) -> Self {
+        let mut utf8 = [0u8; 16];
+        let b = text.as_bytes();
+        let len = b.len().min(15);
+        utf8[..len].copy_from_slice(&b[..len]);
+        Self { raw_code: 0, sym, mods, utf8_len: len as u8, utf8 }
+    }
+
     #[inline]
     pub fn ctrl(&self) -> bool {
         (self.mods & MOD_CTRL) != 0
@@ -1387,6 +1396,18 @@ impl WaylandEngine {
         self.c.own_clipboard = Some((src, ZeroBytes(bytes)));
         let _ = self.c.flush();
     }
+}
+
+impl crate::textarea::Clipboard for WaylandEngine {
+    fn read(&mut self) -> Option<Vec<u8>> {
+        self.read_clipboard()
+    }
+    fn write(&mut self, bytes: Vec<u8>) {
+        self.set_clipboard(bytes);
+    }
+}
+
+impl WaylandEngine {
 
     // --- Ephemeral Direct-memfd Zero-Heap-Allocation Virtual Keyboard Injector ---
 
