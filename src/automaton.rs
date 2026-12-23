@@ -614,7 +614,7 @@ pub fn substring_full(hay: &str, needle_lc: &[char]) -> Option<(i32, u64)> {
                     best = Some((0, true));
                     break;
                 }
-                if best.is_none() || (is_wb && !best.unwrap().1) {
+                if best.is_none_or(|(_, wb)| is_wb && !wb) {
                     best = Some((ci, is_wb));
                     if is_wb {
                         break;

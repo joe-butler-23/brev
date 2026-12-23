@@ -173,10 +173,12 @@ pub struct XkbCore {
 }
 
 impl XkbCore {
-    pub fn new_lazy() -> Self {
+    pub fn new_lazy() -> Result<Self, String> {
         let ctx = unsafe { xkb_context_new(0) };
-        assert!(!ctx.is_null());
-        Self {
+        if ctx.is_null() {
+            return Err("xkb_context_new failed".into());
+        }
+        Ok(Self {
             ctx,
             km: ptr::null_mut(),
             wl_st: ptr::null_mut(),
@@ -185,7 +187,7 @@ impl XkbCore {
             wl_locked_mods: 0,
             wl_group: 0,
             mod_gen: 0,
-        }
+        })
     }
 
     pub fn ensure_fallback_gb(&mut self) {
@@ -210,7 +212,7 @@ impl XkbCore {
 
     #[cfg(test)]
     pub fn new_default_gb() -> Self {
-        let mut s = Self::new_lazy();
+        let mut s = Self::new_lazy().expect("xkb_context_new failed");
         s.ensure_fallback_gb();
         s
     }
@@ -688,11 +690,20 @@ impl WlCore {
         Ok(())
     }
 
+    #[inline(always)]
+    fn le_u32(b: &[u8], off: usize) -> u32 {
+        if off + 4 <= b.len() {
+            u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+        } else {
+            0
+        }
+    }
+
     fn read_wire_str<'a>(pl: &'a [u8], off: &mut usize) -> &'a str {
         if *off + 4 > pl.len() {
             return "";
         }
-        let slen = u32::from_le_bytes(pl[*off..*off + 4].try_into().unwrap()) as usize;
+        let slen = Self::le_u32(pl, *off) as usize;
         *off += 4;
         if slen == 0 || *off > pl.len() || slen > pl.len() - *off {
             return "";
@@ -703,7 +714,7 @@ impl WlCore {
     }
 
     fn dispatch(&mut self, oid: u32, op: u16, pl: &[u8], wait_cb: Option<u32>, cb_done: &mut bool) {
-        let u32_at = |o: usize| u32::from_le_bytes(pl.get(o..o + 4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]));
+        let u32_at = |o: usize| Self::le_u32(pl, o);
 
         let kind = self.objs.get(oid as usize).copied().unwrap_or(ObjKind::None);
 
@@ -1046,6 +1057,14 @@ impl WaylandEngine {
             return Err(format!("failed to connect to Wayland socket {sock}"));
         }
 
+        let xkb = match XkbCore::new_lazy() {
+            Ok(x) => x,
+            Err(e) => {
+                unsafe { br_close(fd) };
+                return Err(e);
+            }
+        };
+
         let mut eng = Self {
             rx_buf: Box::new([0u8; 32768]),
             rx_len: 0,
@@ -1072,7 +1091,7 @@ impl WaylandEngine {
                 focus_grab_mgr_id: 0,
                 toplevels: Vec::new(),
                 focused_toplevel: 0,
-                xkb: XkbCore::new_lazy(),
+                xkb,
                 repeat_rate_hz: 30,
                 repeat_delay_ms: 250,
                 session_locked: false,
@@ -1177,8 +1196,8 @@ impl WaylandEngine {
     fn parse_in_place(&mut self, wait_cb: Option<u32>, cb_done: &mut bool) -> Result<(), String> {
         let mut pos = 0usize;
         while pos + 8 <= self.rx_len {
-            let oid = u32::from_le_bytes(self.rx_buf[pos..pos + 4].try_into().unwrap());
-            let w1 = u32::from_le_bytes(self.rx_buf[pos + 4..pos + 8].try_into().unwrap());
+            let oid = WlCore::le_u32(&self.rx_buf[..], pos);
+            let w1 = WlCore::le_u32(&self.rx_buf[..], pos + 4);
             let size = (w1 >> 16) as usize;
             let op = (w1 & 0xFFFF) as u16;
             if size < 8 || !size.is_multiple_of(4) {
@@ -1264,9 +1283,9 @@ impl WaylandEngine {
         let _ = self.c.flush();
     }
 
-    pub fn ensure_canvas(&mut self, pw: u32, ph: u32) -> &mut [u8] {
-        let need = (pw as usize).checked_mul(ph as usize).and_then(|n| n.checked_mul(4)).expect("canvas size overflow");
-        let ov = self.c.overlay.as_ref().expect("overlay closed");
+    pub fn ensure_canvas(&mut self, pw: u32, ph: u32) -> Option<&mut [u8]> {
+        let need = (pw as usize).checked_mul(ph as usize)?.checked_mul(4)?;
+        let ov = self.c.overlay.as_ref()?;
         // Choose a released (`!busy`) slot first (`M5` tear-free swapchain); only fall back if both are busy.
         let chosen = if ov.slots[0].as_ref().is_none_or(|s| !s.busy) {
             0
@@ -1276,19 +1295,23 @@ impl WaylandEngine {
             1 - ov.active_slot
         };
 
-        let needs_alloc = self.c.overlay.as_ref().unwrap().slots[chosen]
-            .as_ref()
-            .is_none_or(|s| s.w != pw || s.h != ph);
+        let needs_alloc = ov.slots[chosen].as_ref().is_none_or(|s| s.w != pw || s.h != ph);
 
         if needs_alloc {
-            if let Some(old) = self.c.overlay.as_mut().unwrap().slots[chosen].take() {
+            let old = self.c.overlay.as_mut()?.slots[chosen].take();
+            if let Some(old) = old {
                 self.c.tx.req(old.buf_id, 0, &[]);
                 self.c.tx.req(old.pool_id, 1, &[]);
             }
             let mfd = unsafe { br_memfd_create(c"brev-shm".as_ptr(), need) };
-            assert!(mfd >= 0, "memfd_create failed");
+            if mfd < 0 {
+                return None;
+            }
             let ptr = unsafe { br_mmap_rw_fd(mfd, need) };
-            assert!(!ptr.is_null(), "mmap failed");
+            if ptr.is_null() {
+                unsafe { br_close(mfd) };
+                return None;
+            }
 
             let pool_id = self.c.alloc_id(ObjKind::ShmPool);
             let buf_id = self.c.alloc_id(ObjKind::ShmBuffer);
@@ -1298,7 +1321,7 @@ impl WaylandEngine {
                 0,
                 &[Arg::U(buf_id), Arg::I(0), Arg::I(pw as i32), Arg::I(ph as i32), Arg::I((pw * 4) as i32), Arg::U(0)],
             );
-            self.c.overlay.as_mut().unwrap().slots[chosen] = Some(ShmCanvas {
+            self.c.overlay.as_mut()?.slots[chosen] = Some(ShmCanvas {
                 pool_id,
                 buf_id,
                 ptr,
@@ -1309,10 +1332,10 @@ impl WaylandEngine {
             });
         }
 
-        let ov_mut = self.c.overlay.as_mut().unwrap();
+        let ov_mut = self.c.overlay.as_mut()?;
         ov_mut.active_slot = chosen;
-        let shm = ov_mut.slots[chosen].as_ref().unwrap();
-        unsafe { std::slice::from_raw_parts_mut(shm.ptr, shm.len) }
+        let shm = ov_mut.slots[chosen].as_ref()?;
+        Some(unsafe { std::slice::from_raw_parts_mut(shm.ptr, shm.len) })
     }
 
     pub fn present_canvas(&mut self) -> Result<(), String> {

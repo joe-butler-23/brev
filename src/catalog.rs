@@ -438,7 +438,10 @@ pub fn match_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("BREV_YAML_DIR") {
         return PathBuf::from(d);
     }
-    PathBuf::from(std::env::var_os("HOME").expect("HOME unset")).join(".config/brev")
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".config/brev")
 }
 
 // --- Full YAML 1.2 + RFC 8259 Surrogate-Compatible Zeroizing Streaming Loader (`saphyr-parser`) ---
@@ -481,7 +484,9 @@ fn normalize_json_surrogates(raw: &str) -> Option<ZeroStr> {
             i += 12;
             continue;
         }
-        let ch = raw[i..].chars().next().unwrap();
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -526,8 +531,10 @@ fn next_node<'a>(
                     match it.peek() {
                         None => return Err("Unexpected EOF in YAML sequence".into()),
                         Some(Err(_)) => {
-                            let err = it.next().unwrap().unwrap_err();
-                            return Err(err.to_string());
+                            if let Some(Err(err)) = it.next() {
+                                return Err(err.to_string());
+                            }
+                            return Err("YAML parse error".into());
                         }
                         Some(Ok((Event::SequenceEnd, _))) => {
                             let _ = it.next();
@@ -550,8 +557,10 @@ fn next_node<'a>(
                     match it.peek() {
                         None => return Err("Unexpected EOF in YAML mapping".into()),
                         Some(Err(_)) => {
-                            let err = it.next().unwrap().unwrap_err();
-                            return Err(err.to_string());
+                            if let Some(Err(err)) = it.next() {
+                                return Err(err.to_string());
+                            }
+                            return Err("YAML parse error".into());
                         }
                         Some(Ok((Event::MappingEnd, _))) => {
                             let _ = it.next();

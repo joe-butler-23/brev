@@ -940,7 +940,10 @@ impl Engine {
     fn close_popup(&mut self, action: PostCloseAction) {
         self.stop_repeat();
         self.dirty_frame = false;
-        self.ui.reset(&self.cat);
+        self.ui.mode = OverlayMode::Browse { reveal_secret: false };
+        self.ui.query.clear();
+        self.ui.notice.clear();
+        self.ui.notice_is_err = false;
         self.wl.close_overlay();
         self.matcher.reset();
         match action {
@@ -977,10 +980,14 @@ impl Engine {
         if !self.wl.overlay_open() || !self.wl.overlay_configured() || !self.ensure_fonts() {
             return;
         }
-        let fonts = self.fonts.as_deref_mut().unwrap();
+        let Some(fonts) = self.fonts.as_deref_mut() else { return };
         let s = self.wl.scale();
         let (pw, ph) = (W * s, H * s);
-        let slice = self.wl.ensure_canvas(pw, ph);
+        let Some(slice) = self.wl.ensure_canvas(pw, ph) else {
+            eprintln!("brev: SHM canvas allocation failed; closing popup");
+            self.close_popup(PostCloseAction::None);
+            return;
+        };
 
         let mut c = Canvas { buf: slice, pw: pw as i32, ph: ph as i32, scale: s as f32 };
         let caret_bgra = [ACCENT[2], ACCENT[1], ACCENT[0], 255];
@@ -1191,8 +1198,8 @@ impl Engine {
     fn fire_entry(&mut self, idx: usize, backspaces: usize, case_style: CaseStyle, tail: &str) {
         let Some(ent) = self.cat.entries.get(idx) else { return };
         let exp = self.cat.expand_ephemeral(ent, case_style);
-        if tail.is_empty() {
-            let _ = self.wl.inject_expansion(backspaces, &exp.text, None, exp.cursor_back_chars);
+        let res = if tail.is_empty() {
+            self.wl.inject_expansion(backspaces, &exp.text, None, exp.cursor_back_chars)
         } else {
             let mut combined = String::with_capacity(exp.text.len() + tail.len());
             combined.push_str(&exp.text);
@@ -1203,7 +1210,10 @@ impl Engine {
             } else {
                 0
             };
-            let _ = self.wl.inject_expansion(backspaces, &z, None, back);
+            self.wl.inject_expansion(backspaces, &z, None, back)
+        };
+        if let Err(e) = res {
+            eprintln!("brev: expand failed: {e}");
         }
     }
 }
@@ -1271,7 +1281,11 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
     eng.wl.pump_nonblocking()?;
     while let Some(ev) = eng.wl.pop_event() {
         match ev {
-            WlEvent::Configured => eng.dirty_frame = true,
+            WlEvent::Configured => {
+                if eng.wl.overlay_open() {
+                    eng.dirty_frame = true;
+                }
+            }
             WlEvent::Closed => eng.close_popup(PostCloseAction::None),
             WlEvent::Leave => eng.stop_repeat(),
             WlEvent::SessionLocked => {
@@ -1290,6 +1304,10 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
                 }
             }
             WlEvent::Key(kp) => {
+                if !eng.wl.overlay_open() {
+                    eng.stop_repeat();
+                    continue;
+                }
                 let txt = kp.text();
                 let repeatable = matches!(
                     kp.sym,
@@ -1323,7 +1341,7 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
     let mut lock_fd = -1;
     if daemon_mode {
         let lock_path = format!("{}/brev.lock", secure_runtime_dir()?);
-        let cs = CString::new(lock_path.as_str()).unwrap();
+        let cs = CString::new(lock_path.as_str()).map_err(|_| "invalid lock path")?;
         lock_fd = unsafe { br_acquire_lock(cs.as_ptr()) };
         if lock_fd < 0 {
             return Err("brev daemon is already running (brev.lock held)".into());
