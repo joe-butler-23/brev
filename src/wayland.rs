@@ -465,6 +465,8 @@ enum ObjKind {
     LockMgr,
     LockNotif,
     ToplevelMgr,
+    FocusGrabMgr,
+    FocusGrab,
 }
 
 enum Arg<'a> {
@@ -553,6 +555,7 @@ impl Drop for ShmCanvas {
 struct OverlaySurface {
     surface_id: u32,
     layer_id: u32,
+    grab_id: Option<u32>,
     configured: bool,
     slots: [Option<ShmCanvas>; 2],
     active_slot: usize,
@@ -579,6 +582,7 @@ struct WlCore {
     lock_mgr_id: u32,
     lock_notif_id: u32,
     toplevel_mgr_id: u32,
+    focus_grab_mgr_id: u32,
 
     // Server-created foreign toplevel handles (`oid >= 0xFF00_0000`): (oid, pending_activated, committed_activated)
     toplevels: Vec<(u32, bool, bool)>,
@@ -734,6 +738,9 @@ impl WlCore {
                 "zwlr_foreign_toplevel_manager_v1" if self.toplevel_mgr_id == 0 => {
                     self.toplevel_mgr_id = self.bind_global(name, iface, ver.min(3), ObjKind::ToplevelMgr);
                 }
+                "hyprland_focus_grab_manager_v1" if self.focus_grab_mgr_id == 0 => {
+                    self.focus_grab_mgr_id = self.bind_global(name, iface, 1, ObjKind::FocusGrabMgr);
+                }
                 _ => {}
             }
             return;
@@ -789,6 +796,20 @@ impl WlCore {
                     }
                 }
                 _ => {}
+            }
+            return;
+        }
+
+        if kind == ObjKind::FocusGrab {
+            if op == 0 {
+                // `hyprland_focus_grab_v1.cleared`: user clicked outside or another grab superseded us.
+                if let Some(ref mut ov) = self.overlay
+                    && ov.grab_id == Some(oid)
+                {
+                    ov.grab_id = None;
+                    self.tx.req(oid, 3, &[]);
+                    self.events.push_back(WlEvent::Closed);
+                }
             }
             return;
         }
@@ -1015,6 +1036,7 @@ impl WaylandEngine {
                 lock_mgr_id: 0,
                 lock_notif_id: 0,
                 toplevel_mgr_id: 0,
+                focus_grab_mgr_id: 0,
                 toplevels: Vec::new(),
                 focused_toplevel: 0,
                 xkb: XkbCore::new_lazy(),
@@ -1187,6 +1209,7 @@ impl WaylandEngine {
         self.c.overlay = Some(OverlaySurface {
             surface_id,
             layer_id,
+            grab_id: None,
             configured: false,
             slots: [None, None],
             active_slot: 0,
@@ -1196,6 +1219,9 @@ impl WaylandEngine {
 
     pub fn close_overlay(&mut self) {
         let Some(ov) = self.c.overlay.take() else { return };
+        if let Some(gid) = ov.grab_id {
+            self.c.tx.req(gid, 3, &[]);
+        }
         for shm in ov.slots.into_iter().flatten() {
             self.c.tx.req(shm.buf_id, 0, &[]);
             self.c.tx.req(shm.pool_id, 1, &[]);
@@ -1261,11 +1287,26 @@ impl WaylandEngine {
         let slot = ov.active_slot;
         let Some(ref mut shm) = ov.slots[slot] else { return Ok(()) };
         shm.busy = true;
-        let (surf_id, buf_id, w, h) = (ov.surface_id, shm.buf_id, shm.w as i32, shm.h as i32);
+        let (surf_id, buf_id, w, h, need_grab) = (
+            ov.surface_id,
+            shm.buf_id,
+            shm.w as i32,
+            shm.h as i32,
+            ov.grab_id.is_none() && self.c.focus_grab_mgr_id != 0,
+        );
         self.c.tx.req(surf_id, 8, &[Arg::I(self.c.scale as i32)]);
         self.c.tx.req(surf_id, 1, &[Arg::U(buf_id), Arg::I(0), Arg::I(0)]);
         self.c.tx.req(surf_id, 9, &[Arg::I(0), Arg::I(0), Arg::I(w), Arg::I(h)]);
         self.c.tx.req(surf_id, 6, &[]);
+        if need_grab {
+            let gid = self.c.alloc_id(ObjKind::FocusGrab);
+            self.c.tx.req(self.c.focus_grab_mgr_id, 0, &[Arg::U(gid)]);
+            self.c.tx.req(gid, 0, &[Arg::U(surf_id)]);
+            self.c.tx.req(gid, 2, &[]);
+            if let Some(ref mut ov2) = self.c.overlay {
+                ov2.grab_id = Some(gid);
+            }
+        }
         self.c.flush()
     }
 

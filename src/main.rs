@@ -51,35 +51,34 @@ unsafe extern "C" {
     fn br_monotonic_ms() -> u32;
 }
 
-const W: u32 = 820;
-const H: u32 = 460;
+const W: u32 = 800;
+const H: u32 = 452;
 const VISIBLE_ROWS: usize = 10;
 
-// Clean two-pane geometry (logical px)
-const LEFT_X: f32 = 14.0;
-const LEFT_W: f32 = 276.0;
-const RIGHT_X: f32 = 302.0;
-const RIGHT_W: f32 = W as f32 - RIGHT_X - 14.0; // 504.0
-const BODY_X: f32 = RIGHT_X + 14.0;
+// Calm, minimal two-pane geometry: narrow trigger column + spacious prompt surface
+const LEFT_X: f32 = 16.0;
+const LEFT_W: f32 = 132.0;
+const RIGHT_X: f32 = 160.0;
+const RIGHT_W: f32 = W as f32 - RIGHT_X - 16.0; // 624.0
+const BODY_X: f32 = RIGHT_X + 16.0;
 const BODY_Y: f32 = 114.0;
-const BODY_W: f32 = RIGHT_W - 28.0;
-const BODY_H: f32 = 320.0;
-const BODY_FONT_PX: f32 = 14.5;
-const BODY_LINE_H: f32 = 22.0;
-const BODY_VIS_ROWS: usize = 14;
+const BODY_W: f32 = RIGHT_W - 32.0;
+const BODY_H: f32 = 310.0;
+const BODY_FONT_PX: f32 = 15.0;
+const BODY_LINE_H: f32 = 23.0;
+const BODY_VIS_ROWS: usize = 13;
 
-// High-contrast dark palette (BGRA for surfaces, RGB for text/borders)
-const BG: [u8; 4] = [0x18, 0x13, 0x11, 0xfa];
-const PANEL: [u8; 4] = [0x22, 0x1b, 0x17, 0xff];
-const SURFACE: [u8; 4] = [0x27, 0x1f, 0x1b, 0xff];
-const SURFACE_HI: [u8; 4] = [0x40, 0x31, 0x2a, 0xff];
-const DIVIDER: [u8; 4] = [0x44, 0x35, 0x2d, 0xff];
+// High-contrast calm dark palette (BGRA for surfaces, RGB for text/borders)
+const BG: [u8; 4] = [0x16, 0x12, 0x10, 0xfc];
+const SURFACE: [u8; 4] = [0x23, 0x1c, 0x18, 0xff];
+const SURFACE_HI: [u8; 4] = [0x3d, 0x2e, 0x26, 0xff];
+const DIVIDER: [u8; 4] = [0x3a, 0x2e, 0x27, 0xff];
 const SEL_BG: [u8; 4] = [0x6b, 0x4d, 0x3b, 0xff];
-const BORDER_DIM: [u8; 3] = [0x3d, 0x47, 0x59];
+const BORDER_DIM: [u8; 3] = [0x35, 0x3e, 0x4f];
 const ACCENT: [u8; 3] = [0x9c, 0xe0, 0xdf];
 const ACCENT_HI: [u8; 3] = [0xb8, 0xe0, 0x9c];
 const FG: [u8; 3] = [0xff, 0xff, 0xff];
-const FG_DIM: [u8; 3] = [0xa9, 0xb4, 0xc7];
+const FG_DIM: [u8; 3] = [0xa8, 0xb3, 0xc7];
 const URGENT: [u8; 3] = [0xf2, 0x8b, 0x94];
 
 struct Canvas<'a> {
@@ -481,6 +480,7 @@ struct Engine {
     daemon_mode: bool,
     source: Box<dyn PromptSource>,
     secrets: SopsSecretSource,
+    last_watch_fp: u64,
     cat: Catalog,
     matcher: RollingMatcher,
     fonts: Option<Box<FontStack>>,
@@ -570,11 +570,16 @@ impl Engine {
         self.hits.len() + 1 // trailing `+ New prompt` virtual row
     }
 
+    fn compute_watch_fp(&self) -> u64 {
+        self.source.watch_fingerprint().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.secrets.watch_fingerprint()
+    }
+
     fn reload_catalog(&mut self) {
         let old_trigs = trigger_signature_set(&self.cat);
         let new_cat = load_catalog_from(self.source.as_ref(), &self.secrets);
         let new_trigs = trigger_signature_set(&new_cat);
         self.cat = new_cat;
+        self.last_watch_fp = self.compute_watch_fp();
         if old_trigs != new_trigs {
             self.matcher = RollingMatcher::compile_catalog(&self.cat);
         }
@@ -830,21 +835,21 @@ impl Engine {
         let caret_bgra = [ACCENT[2], ACCENT[1], ACCENT[0], 255];
         c.fill_rrect(1.0, 1.0, W as f32 - 2.0, H as f32 - 2.0, 10.0, BG, Some((1.5, BORDER_DIM)));
 
-        // --- Top Search Bar (uncluttered, full-width, no count/source badge) ---
-        let search_border = if self.focus == Focus::Search { (1.5, ACCENT) } else { (1.0, BORDER_DIM) };
-        c.fill_rrect(14.0, 14.0, W as f32 - 28.0, 38.0, 7.0, SURFACE, Some(search_border));
+        // --- Top Search Bar ---
+        let search_border = (self.focus == Focus::Search).then_some((1.5, ACCENT));
+        c.fill_rrect(16.0, 16.0, W as f32 - 32.0, 38.0, 7.0, SURFACE, search_border);
         if self.query.text.is_empty() {
-            c.draw_line(fonts, 15.0, 26.0, 23.0, W as f32 - 52.0, FG_DIM, 0, FG_DIM, "Search…");
+            c.draw_line(fonts, 15.0, 28.0, 25.0, W as f32 - 56.0, FG_DIM, 0, FG_DIM, "Search…");
             if self.focus == Focus::Search {
-                c.fill_rrect(25.0, 22.5, 1.5, 18.0, 0.5, caret_bgra, None);
+                c.fill_rrect(27.0, 24.5, 1.5, 18.0, 0.5, caret_bgra, None);
             }
         } else {
             c.draw_edit_line(
                 fonts,
                 15.0,
-                26.0,
-                23.0,
-                W as f32 - 52.0,
+                28.0,
+                25.0,
+                W as f32 - 56.0,
                 FG,
                 caret_bgra,
                 self.focus == Focus::Search,
@@ -852,70 +857,50 @@ impl Engine {
             );
         }
 
-        // --- Left Column: Clean Trigger + Summary List + `+ New prompt` ---
-        c.fill_rrect(LEFT_X, 62.0, LEFT_W, 384.0, 7.0, PANEL, Some((1.0, BORDER_DIM)));
+        // --- Left Column: Calm Trigger List Only (+ New) ---
         let total = self.hits.len() + 1;
-        let mut y = 68.0;
+        let mut y = 66.0;
         for row_i in self.scroll..total.min(self.scroll + VISIBLE_ROWS) {
             let selected = row_i == self.sel;
             if selected {
-                c.fill_rrect(LEFT_X + 6.0, y, LEFT_W - 12.0, 34.0, 5.0, SURFACE_HI, None);
-                c.fill_rrect(LEFT_X + 6.0, y + 6.0, 3.0, 22.0, 1.5, caret_bgra, None);
+                c.fill_rrect(LEFT_X, y, LEFT_W, 34.0, 6.0, SURFACE_HI, None);
+                c.fill_rrect(LEFT_X, y + 7.0, 2.5, 20.0, 1.25, caret_bgra, None);
             }
             if let Some(hit) = self.hits.get(row_i) {
                 let ent = &self.cat.entries[hit.idx];
-                c.draw_line(
-                    fonts,
-                    14.5,
-                    LEFT_X + 16.0,
-                    y + 7.5,
-                    66.0,
-                    ACCENT,
-                    hit.trig_hi,
-                    ACCENT_HI,
-                    self.cat.str(ent.disp_trig),
-                );
-                let fg = if selected { FG } else { [0xe6, 0xec, 0xf5] };
-                c.draw_line(
-                    fonts,
-                    14.0,
-                    LEFT_X + 86.0,
-                    y + 8.0,
-                    LEFT_W - 100.0,
-                    fg,
-                    hit.sum_hi,
-                    ACCENT_HI,
-                    self.cat.str(ent.summary),
-                );
+                let (label, hi) = if ent.trig_count > 0 {
+                    (self.cat.str(ent.disp_trig), hit.trig_hi)
+                } else {
+                    (self.cat.str(ent.summary), hit.sum_hi)
+                };
+                let fg = if selected { FG } else { [0xd8, 0xe1, 0xee] };
+                c.draw_line(fonts, 14.5, LEFT_X + 12.0, y + 7.5, LEFT_W - 20.0, fg, hi, ACCENT_HI, label);
             } else {
-                let fg = if selected { ACCENT_HI } else { ACCENT };
-                c.draw_line(fonts, 14.0, LEFT_X + 16.0, y + 8.0, LEFT_W - 28.0, fg, 0, fg, "+ New prompt");
+                let fg = if selected { ACCENT_HI } else { FG_DIM };
+                c.draw_line(fonts, 14.0, LEFT_X + 12.0, y + 8.0, LEFT_W - 20.0, fg, 0, fg, "+ New");
             }
             y += 37.0;
         }
 
-        // --- Right Pane: Single Clean High-Contrast Prompt Card (No Labels / No Stacked Boxes / No Footer Tips) ---
-        let card_border = match self.focus {
-            Focus::Body | Focus::Triggers | Focus::Tags => (1.5, ACCENT),
-            Focus::Search => (1.0, BORDER_DIM),
-        };
-        c.fill_rrect(RIGHT_X, 62.0, RIGHT_W, 384.0, 7.0, SURFACE, Some(card_border));
+        // --- Right Pane: Spacious High-Contrast Prompt Surface ---
+        let card_border = matches!(self.focus, Focus::Body | Focus::Triggers | Focus::Tags).then_some((1.5, ACCENT));
+        c.fill_rrect(RIGHT_X, 64.0, RIGHT_W, 372.0, 8.0, SURFACE, card_border);
 
-        // Compact label-free inline header row (`:triggers` left, `#tags` right)
-        let trig_x = RIGHT_X + 14.0;
-        let trig_w = 224.0;
-        let tags_x = RIGHT_X + 250.0;
-        let tags_w = RIGHT_W - 264.0;
+        // Quiet inline header (`:triggers` left, `#tags` right — no form labels)
+        let trig_x = RIGHT_X + 16.0;
+        let trig_w = 270.0;
+        let tags_x = RIGHT_X + 300.0;
+        let tags_w = RIGHT_W - 316.0;
         if self.focus == Focus::Triggers {
-            c.fill_rrect(trig_x - 6.0, 70.0, trig_w + 12.0, 28.0, 5.0, SURFACE_HI, Some((1.0, ACCENT)));
+            c.fill_rrect(trig_x - 6.0, 71.0, trig_w + 12.0, 28.0, 5.0, SURFACE_HI, Some((1.0, ACCENT)));
         }
         if self.focus == Focus::Tags {
-            c.fill_rrect(tags_x - 6.0, 70.0, tags_w + 12.0, 28.0, 5.0, SURFACE_HI, Some((1.0, ACCENT)));
+            c.fill_rrect(tags_x - 6.0, 71.0, tags_w + 12.0, 28.0, 5.0, SURFACE_HI, Some((1.0, ACCENT)));
         }
         if self.draft.triggers.text.is_empty() {
-            c.draw_line(fonts, 14.0, trig_x, 75.5, trig_w, FG_DIM, 0, FG_DIM, ":trigger");
+            c.draw_line(fonts, 14.0, trig_x, 76.5, trig_w, FG_DIM, 0, FG_DIM, ":trigger");
             if self.focus == Focus::Triggers {
-                c.fill_rrect(trig_x, 74.5, 1.5, 18.0, 0.5, caret_bgra, None);
+                c.fill_rrect(trig_x, 75.5, 1.5, 18.0, 0.5, caret_bgra, None);
             }
         } else {
             let col = if self.draft.read_only { FG_DIM } else { ACCENT };
@@ -923,7 +908,7 @@ impl Engine {
                 fonts,
                 14.5,
                 trig_x,
-                75.5,
+                76.5,
                 trig_w,
                 col,
                 caret_bgra,
@@ -933,10 +918,10 @@ impl Engine {
         }
         if self.draft.tags.text.is_empty() {
             if self.focus == Focus::Tags || self.draft.editing_id.is_none() {
-                c.draw_line(fonts, 13.5, tags_x, 76.0, tags_w, FG_DIM, 0, FG_DIM, "#tags");
+                c.draw_line(fonts, 13.5, tags_x, 77.0, tags_w, FG_DIM, 0, FG_DIM, "#tag");
             }
             if self.focus == Focus::Tags {
-                c.fill_rrect(tags_x, 74.5, 1.5, 18.0, 0.5, caret_bgra, None);
+                c.fill_rrect(tags_x, 75.5, 1.5, 18.0, 0.5, caret_bgra, None);
             }
         } else {
             let col = if self.draft.read_only { FG_DIM } else { ACCENT_HI };
@@ -944,7 +929,7 @@ impl Engine {
                 fonts,
                 13.5,
                 tags_x,
-                76.0,
+                77.0,
                 tags_w,
                 col,
                 caret_bgra,
@@ -953,8 +938,8 @@ impl Engine {
             );
         }
 
-        // Subtle hairline divider between inline header and main prompt canvas
-        c.fill_rrect(RIGHT_X + 12.0, 104.0, RIGHT_W - 24.0, 1.0, 0.0, DIVIDER, None);
+        // Hairline divider between inline header and main prompt canvas
+        c.fill_rrect(RIGHT_X + 14.0, 105.0, RIGHT_W - 28.0, 1.0, 0.0, DIVIDER, None);
 
         let body_active = self.focus == Focus::Body;
         if self.draft.is_secret {
@@ -966,10 +951,10 @@ impl Engine {
                 tmp.set_text(&exp.text);
                 c.draw_textarea(fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, false, &tmp);
             } else {
-                c.draw_line(fonts, 14.5, BODY_X, BODY_Y + 120.0, BODY_W, FG_DIM, 0, FG_DIM, "••••••••  (SOPS secret)");
+                c.draw_line(fonts, 14.5, BODY_X, BODY_Y + 110.0, BODY_W, FG_DIM, 0, FG_DIM, "••••••••");
             }
         } else if self.draft.body.text.is_empty() && !body_active {
-            c.draw_line(fonts, BODY_FONT_PX, BODY_X, BODY_Y + 2.0, BODY_W, FG_DIM, 0, FG_DIM, "Write prompt…");
+            c.draw_line(fonts, BODY_FONT_PX, BODY_X, BODY_Y + 2.0, BODY_W, FG_DIM, 0, FG_DIM, "Prompt…");
         } else {
             let fg = if self.draft.read_only { FG_DIM } else { FG };
             c.draw_textarea(
@@ -986,15 +971,15 @@ impl Engine {
             );
         }
 
-        // Show compact bottom toast ONLY when an explicit error or confirmation notice exists.
+        // Compact toast ONLY when an explicit error or confirmation notice exists.
         let toast = if !self.notice.is_empty() {
             Some((self.notice.as_str(), if self.notice_is_err { URGENT } else { ACCENT_HI }))
         } else {
             self.cat.errors.first().map(|e| (e.as_str(), URGENT))
         };
         if let Some((msg, col)) = toast {
-            c.fill_rrect(RIGHT_X + 10.0, 412.0, RIGHT_W - 20.0, 26.0, 5.0, PANEL, Some((1.0, col)));
-            c.draw_line(fonts, 12.5, RIGHT_X + 18.0, 418.0, RIGHT_W - 36.0, col, 0, col, msg);
+            c.fill_rrect(RIGHT_X + 12.0, 404.0, RIGHT_W - 24.0, 24.0, 5.0, BG, Some((1.0, col)));
+            c.draw_line(fonts, 12.5, RIGHT_X + 20.0, 409.5, RIGHT_W - 40.0, col, 0, col, msg);
         }
 
         let _ = self.wl.present_canvas();
@@ -1365,6 +1350,7 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
 
     let (source, secrets) = select_prompt_source();
     let cat = load_catalog_from(source.as_ref(), &secrets);
+    let last_watch_fp = source.watch_fingerprint().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ secrets.watch_fingerprint();
     let matcher = RollingMatcher::compile_catalog(&cat);
     let wl = WaylandEngine::connect()?;
 
@@ -1418,6 +1404,7 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
         daemon_mode,
         source,
         secrets,
+        last_watch_fp,
         cat,
         matcher,
         fonts: None,
@@ -1519,9 +1506,14 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
                         arm_cfg_watches(ino_cfg, eng.source.as_ref(), &eng.secrets);
                     }
                     if (flags & 1) != 0 {
-                        eng.reload_catalog();
-                        if eng.wl.overlay_open() {
-                            eng.render_overlay();
+                        let fp = eng.compute_watch_fp();
+                        if fp != eng.last_watch_fp {
+                            eng.reload_catalog();
+                            // Discard self-generated IN_CLOSE_WRITE events (e.g. SQLite WAL read-only open/close).
+                            let _ = unsafe { br_inotify_drain_cfg(ino_cfg) };
+                            if eng.wl.overlay_open() {
+                                eng.render_overlay();
+                            }
                         }
                     }
                 }

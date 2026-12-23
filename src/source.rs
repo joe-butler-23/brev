@@ -34,16 +34,41 @@ pub struct UpsertPrompt {
 }
 
 /// Modular prompt storage seam.
-/// Swapping the backing store (PTT, YAML, or any future store) implements only these 5 methods.
+/// Swapping the backing store (PTT, YAML, or any future store) implements only these methods.
 pub trait PromptSource {
     fn name(&self) -> &'static str;
     fn watch_dirs(&self) -> Vec<PathBuf>;
+    fn watch_fingerprint(&self) -> u64;
     fn load(&self, errors: &mut Vec<String>) -> Vec<SourceRecord>;
     fn upsert(&self, req: &UpsertPrompt) -> Result<String, String>;
     fn delete(&self, id: &str) -> Result<(), String>;
     fn external_edit_target(&self) -> Option<PathBuf> {
         None
     }
+}
+
+fn fnv1a_u64(mut h: u64, v: u64) -> u64 {
+    for b in v.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn hash_file_meta(mut h: u64, path: &Path) -> u64 {
+    if let Ok(m) = fs::metadata(path) {
+        h = fnv1a_u64(h, m.len());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            h = fnv1a_u64(h, m.ino());
+            h = fnv1a_u64(h, m.mtime() as u64);
+            h = fnv1a_u64(h, m.mtime_nsec() as u64);
+        }
+    } else {
+        h = fnv1a_u64(h, 0);
+    }
+    h
 }
 
 // --- Backend 1: PTT (`tag/prompt` via `ptt sql` / `ptt write --apply`) ---
@@ -288,6 +313,17 @@ impl PromptSource for PttPromptSource {
         std::env::var_os("HOME")
             .map(|h| vec![PathBuf::from(h).join(".local/share/ptt")])
             .unwrap_or_default()
+    }
+
+    fn watch_fingerprint(&self) -> u64 {
+        let base = self.db_path.clone().unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".local/share/ptt/ptt.db"))
+                .unwrap_or_default()
+        });
+        let wal = PathBuf::from(format!("{}-wal", base.display()));
+        let h = hash_file_meta(0xcbf2_9ce4_8422_2325, &base);
+        hash_file_meta(h, &wal)
     }
 
     fn load(&self, errors: &mut Vec<String>) -> Vec<SourceRecord> {
@@ -536,6 +572,25 @@ impl PromptSource for YamlPromptSource {
         dirs
     }
 
+    fn watch_fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for d in self.watch_dirs() {
+            if let Ok(rd) = fs::read_dir(&d) {
+                let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for p in paths {
+                    if let Some(ns) = p.file_name().and_then(|n| n.to_str())
+                        && !ns.starts_with('.')
+                        && (ns.ends_with(".yml") || ns.ends_with(".yaml"))
+                    {
+                        h = hash_file_meta(h, &p);
+                    }
+                }
+            }
+        }
+        h
+    }
+
     fn load(&self, errors: &mut Vec<String>) -> Vec<SourceRecord> {
         let mut records = Vec::new();
         let mut stack = vec![self.dir.clone()];
@@ -722,6 +777,30 @@ impl SopsSecretSource {
             out.push(PathBuf::from("/run/secrets/rendered"));
         }
         out
+    }
+
+    pub fn watch_fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for f in &self.files {
+            h = hash_file_meta(h, f);
+        }
+        if let Some(dir) = &self.scan_dir
+            && let Ok(rd) = fs::read_dir(dir)
+        {
+            let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                if let Some(ns) = p.file_name().and_then(|n| n.to_str())
+                    && (ns.ends_with(".yml") || ns.ends_with(".yaml"))
+                {
+                    let real = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                    if is_secret_path(ns, &real) {
+                        h = hash_file_meta(h, &real);
+                    }
+                }
+            }
+        }
+        h
     }
 
     pub fn load(&self, errors: &mut Vec<String>) -> Vec<SourceRecord> {
