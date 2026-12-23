@@ -51,28 +51,27 @@ unsafe extern "C" {
     fn br_monotonic_ms() -> u32;
 }
 
-const W: u32 = 800;
-const H: u32 = 452;
-const VISIBLE_ROWS: usize = 10;
+const W: u32 = 632;
+const H: u32 = 368;
+const VISIBLE_ROWS: usize = 9;
 
-// Calm, minimal two-pane geometry: narrow trigger column + spacious prompt surface
-const LEFT_X: f32 = 16.0;
-const LEFT_W: f32 = 132.0;
-const RIGHT_X: f32 = 160.0;
-const RIGHT_W: f32 = W as f32 - RIGHT_X - 16.0; // 624.0
-const BODY_X: f32 = RIGHT_X + 16.0;
-const BODY_Y: f32 = 114.0;
-const BODY_W: f32 = RIGHT_W - 32.0;
-const BODY_H: f32 = 310.0;
-const BODY_FONT_PX: f32 = 15.0;
-const BODY_LINE_H: f32 = 23.0;
-const BODY_VIS_ROWS: usize = 13;
+// Data-anchored compact geometry: 102px trigger column + 496px Bringhurst-measure prompt surface
+const LEFT_X: f32 = 12.0;
+const LEFT_W: f32 = 102.0;
+const RIGHT_X: f32 = 124.0;
+const RIGHT_W: f32 = W as f32 - RIGHT_X - 12.0; // 496.0
+const BODY_X: f32 = RIGHT_X + 14.0;
+const BODY_Y: f32 = 68.0;
+const BODY_W: f32 = RIGHT_W - 28.0; // 468.0
+const BODY_H: f32 = 250.0;
+const BODY_FONT_PX: f32 = 13.8;
+const BODY_LINE_H: f32 = 20.5;
+const BODY_VIS_ROWS: usize = 12;
 
 // High-contrast calm dark palette (BGRA for surfaces, RGB for text/borders)
 const BG: [u8; 4] = [0x16, 0x12, 0x10, 0xfc];
 const SURFACE: [u8; 4] = [0x23, 0x1c, 0x18, 0xff];
 const SURFACE_HI: [u8; 4] = [0x3d, 0x2e, 0x26, 0xff];
-const DIVIDER: [u8; 4] = [0x3a, 0x2e, 0x27, 0xff];
 const SEL_BG: [u8; 4] = [0x6b, 0x4d, 0x3b, 0xff];
 const BORDER_DIM: [u8; 3] = [0x35, 0x3e, 0x4f];
 const ACCENT: [u8; 3] = [0x9c, 0xe0, 0xdf];
@@ -837,19 +836,19 @@ impl Engine {
 
         // --- Top Search Bar ---
         let search_border = (self.focus == Focus::Search).then_some((1.5, ACCENT));
-        c.fill_rrect(16.0, 16.0, W as f32 - 32.0, 38.0, 7.0, SURFACE, search_border);
+        c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 7.0, SURFACE, search_border);
         if self.query.text.is_empty() {
-            c.draw_line(fonts, 15.0, 28.0, 25.0, W as f32 - 56.0, FG_DIM, 0, FG_DIM, "Search…");
+            c.draw_line(fonts, 14.0, 24.0, 20.5, W as f32 - 48.0, FG_DIM, 0, FG_DIM, "Search…");
             if self.focus == Focus::Search {
-                c.fill_rrect(27.0, 24.5, 1.5, 18.0, 0.5, caret_bgra, None);
+                c.fill_rrect(23.0, 20.0, 1.5, 17.0, 0.5, caret_bgra, None);
             }
         } else {
             c.draw_edit_line(
                 fonts,
-                15.0,
-                28.0,
-                25.0,
-                W as f32 - 56.0,
+                14.0,
+                24.0,
+                20.5,
+                W as f32 - 48.0,
                 FG,
                 caret_bgra,
                 self.focus == Focus::Search,
@@ -857,91 +856,59 @@ impl Engine {
             );
         }
 
-        // --- Left Column: Calm Trigger List Only (+ New) ---
+        // --- Left Column: Single Source of Truth for Triggers (In-Place Editable!) ---
         let total = self.hits.len() + 1;
-        let mut y = 66.0;
+        let mut y = 56.0;
         for row_i in self.scroll..total.min(self.scroll + VISIBLE_ROWS) {
             let selected = row_i == self.sel;
+            let editing_trig = selected && self.focus == Focus::Triggers;
             if selected {
-                c.fill_rrect(LEFT_X, y, LEFT_W, 34.0, 6.0, SURFACE_HI, None);
-                c.fill_rrect(LEFT_X, y + 7.0, 2.5, 20.0, 1.25, caret_bgra, None);
+                let border = editing_trig.then_some((1.5, ACCENT));
+                c.fill_rrect(LEFT_X, y, LEFT_W, 30.0, 6.0, SURFACE_HI, border);
+                if !editing_trig {
+                    c.fill_rrect(LEFT_X, y + 6.0, 2.5, 18.0, 1.25, caret_bgra, None);
+                }
             }
-            if let Some(hit) = self.hits.get(row_i) {
+            if editing_trig {
+                if self.draft.triggers.text.is_empty() {
+                    c.draw_line(fonts, 13.5, LEFT_X + 9.0, y + 6.5, LEFT_W - 16.0, FG_DIM, 0, FG_DIM, ":trig");
+                    c.fill_rrect(LEFT_X + 8.5, y + 6.0, 1.5, 17.0, 0.5, caret_bgra, None);
+                } else {
+                    c.draw_edit_line(
+                        fonts,
+                        13.5,
+                        LEFT_X + 9.0,
+                        y + 6.5,
+                        LEFT_W - 16.0,
+                        ACCENT,
+                        caret_bgra,
+                        true,
+                        &self.draft.triggers,
+                    );
+                }
+            } else if let Some(hit) = self.hits.get(row_i) {
                 let ent = &self.cat.entries[hit.idx];
                 let (label, hi) = if ent.trig_count > 0 {
                     (self.cat.str(ent.disp_trig), hit.trig_hi)
                 } else {
                     (self.cat.str(ent.summary), hit.sum_hi)
                 };
-                let fg = if selected { FG } else { [0xd8, 0xe1, 0xee] };
-                c.draw_line(fonts, 14.5, LEFT_X + 12.0, y + 7.5, LEFT_W - 20.0, fg, hi, ACCENT_HI, label);
+                let fg = if selected { ACCENT } else { [0xd8, 0xe1, 0xee] };
+                c.draw_line(fonts, 13.8, LEFT_X + 10.0, y + 6.5, LEFT_W - 16.0, fg, hi, ACCENT_HI, label);
             } else {
+                let is_draft_new = selected && self.draft.editing_id.is_none() && !self.draft.triggers.text.is_empty();
+                let txt = if is_draft_new { self.draft.triggers.text.as_str() } else { "+ New" };
                 let fg = if selected { ACCENT_HI } else { FG_DIM };
-                c.draw_line(fonts, 14.0, LEFT_X + 12.0, y + 8.0, LEFT_W - 20.0, fg, 0, fg, "+ New");
+                c.draw_line(fonts, 13.5, LEFT_X + 10.0, y + 6.5, LEFT_W - 16.0, fg, 0, fg, txt);
             }
-            y += 37.0;
+            y += 33.0;
         }
 
-        // --- Right Pane: Spacious High-Contrast Prompt Surface ---
-        let card_border = matches!(self.focus, Focus::Body | Focus::Triggers | Focus::Tags).then_some((1.5, ACCENT));
-        c.fill_rrect(RIGHT_X, 64.0, RIGHT_W, 372.0, 8.0, SURFACE, card_border);
-
-        // Quiet inline header (`:triggers` left, `#tags` right — no form labels)
-        let trig_x = RIGHT_X + 16.0;
-        let trig_w = 270.0;
-        let tags_x = RIGHT_X + 300.0;
-        let tags_w = RIGHT_W - 316.0;
-        if self.focus == Focus::Triggers {
-            c.fill_rrect(trig_x - 6.0, 71.0, trig_w + 12.0, 28.0, 5.0, SURFACE_HI, Some((1.0, ACCENT)));
-        }
-        if self.focus == Focus::Tags {
-            c.fill_rrect(tags_x - 6.0, 71.0, tags_w + 12.0, 28.0, 5.0, SURFACE_HI, Some((1.0, ACCENT)));
-        }
-        if self.draft.triggers.text.is_empty() {
-            c.draw_line(fonts, 14.0, trig_x, 76.5, trig_w, FG_DIM, 0, FG_DIM, ":trigger");
-            if self.focus == Focus::Triggers {
-                c.fill_rrect(trig_x, 75.5, 1.5, 18.0, 0.5, caret_bgra, None);
-            }
-        } else {
-            let col = if self.draft.read_only { FG_DIM } else { ACCENT };
-            c.draw_edit_line(
-                fonts,
-                14.5,
-                trig_x,
-                76.5,
-                trig_w,
-                col,
-                caret_bgra,
-                self.focus == Focus::Triggers,
-                &self.draft.triggers,
-            );
-        }
-        if self.draft.tags.text.is_empty() {
-            if self.focus == Focus::Tags || self.draft.editing_id.is_none() {
-                c.draw_line(fonts, 13.5, tags_x, 77.0, tags_w, FG_DIM, 0, FG_DIM, "#tag");
-            }
-            if self.focus == Focus::Tags {
-                c.fill_rrect(tags_x, 75.5, 1.5, 18.0, 0.5, caret_bgra, None);
-            }
-        } else {
-            let col = if self.draft.read_only { FG_DIM } else { ACCENT_HI };
-            c.draw_edit_line(
-                fonts,
-                13.5,
-                tags_x,
-                77.0,
-                tags_w,
-                col,
-                caret_bgra,
-                self.focus == Focus::Tags,
-                &self.draft.tags,
-            );
-        }
-
-        // Hairline divider between inline header and main prompt canvas
-        c.fill_rrect(RIGHT_X + 14.0, 105.0, RIGHT_W - 28.0, 1.0, 0.0, DIVIDER, None);
-
+        // --- Right Pane: Pure Prompt Surface (No Header Row, No Duplicate Trigger, `#tag` Bottom-Right) ---
         let body_active = self.focus == Focus::Body;
+        let card_border = body_active.then_some((1.5, ACCENT));
+        c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 300.0, 8.0, SURFACE, card_border);
+
         if self.draft.is_secret {
             if self.reveal_secret
                 && let Some(hit) = self.hits.get(self.sel)
@@ -951,7 +918,7 @@ impl Engine {
                 tmp.set_text(&exp.text);
                 c.draw_textarea(fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, false, &tmp);
             } else {
-                c.draw_line(fonts, 14.5, BODY_X, BODY_Y + 110.0, BODY_W, FG_DIM, 0, FG_DIM, "••••••••");
+                c.draw_line(fonts, 14.0, BODY_X, BODY_Y + 96.0, BODY_W, FG_DIM, 0, FG_DIM, "••••••••");
             }
         } else if self.draft.body.text.is_empty() && !body_active {
             c.draw_line(fonts, BODY_FONT_PX, BODY_X, BODY_Y + 2.0, BODY_W, FG_DIM, 0, FG_DIM, "Prompt…");
@@ -971,15 +938,33 @@ impl Engine {
             );
         }
 
-        // Compact toast ONLY when an explicit error or confirmation notice exists.
+        // Bottom-right `#tag` (quiet when browsing, in-place editable pill when `Focus::Tags`)
+        let tag_y = 330.0;
+        let max_tag_w = 210.0f32;
+        if self.focus == Focus::Tags {
+            let tx = RIGHT_X + RIGHT_W - max_tag_w - 10.0;
+            c.fill_rrect(tx - 6.0, tag_y - 4.0, max_tag_w + 12.0, 24.0, 5.0, SURFACE_HI, Some((1.0, ACCENT)));
+            if self.draft.tags.text.is_empty() {
+                c.draw_line(fonts, 12.5, tx, tag_y, max_tag_w, FG_DIM, 0, FG_DIM, "#tag");
+                c.fill_rrect(tx - 0.5, tag_y - 0.5, 1.5, 16.0, 0.5, caret_bgra, None);
+            } else {
+                c.draw_edit_line(fonts, 12.5, tx, tag_y, max_tag_w, ACCENT_HI, caret_bgra, true, &self.draft.tags);
+            }
+        } else if !self.draft.tags.text.is_empty() {
+            let tw = fonts.measure_px(12.5, &self.draft.tags.text).min(max_tag_w);
+            let tx = RIGHT_X + RIGHT_W - tw - 14.0;
+            let col = if self.draft.read_only { FG_DIM } else { ACCENT_HI };
+            c.draw_line(fonts, 12.5, tx, tag_y, max_tag_w, col, 0, col, &self.draft.tags.text);
+        }
+
+        // Bottom-left toast ONLY when an explicit error or confirmation notice exists (opposite `#tag`).
         let toast = if !self.notice.is_empty() {
             Some((self.notice.as_str(), if self.notice_is_err { URGENT } else { ACCENT_HI }))
         } else {
             self.cat.errors.first().map(|e| (e.as_str(), URGENT))
         };
         if let Some((msg, col)) = toast {
-            c.fill_rrect(RIGHT_X + 12.0, 404.0, RIGHT_W - 24.0, 24.0, 5.0, BG, Some((1.0, col)));
-            c.draw_line(fonts, 12.5, RIGHT_X + 20.0, 409.5, RIGHT_W - 40.0, col, 0, col, msg);
+            c.draw_line(fonts, 12.5, BODY_X, tag_y, RIGHT_W - max_tag_w - 36.0, col, 0, col, msg);
         }
 
         let _ = self.wl.present_canvas();
