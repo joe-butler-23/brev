@@ -2028,6 +2028,10 @@ mod tests {
         assert!(!ptt_recs[0].word && ptt_recs[0].propagate_case);
         assert_eq!(ptt_recs[1].title, "");
         assert!(ptt_recs[1].tags.is_empty() && ptt_recs[1].word && !ptt_recs[1].propagate_case);
+
+        // Verify exact `ptt --format json write --apply` response entityId extraction
+        let write_resp = r#"{"status":"applied","writeId":"abc","operations":[{"entityId":"note/xYz123","status":"applied","changedFields":["title"]}]}"#;
+        assert_eq!(crate::source::extract_written_entity_id(write_resp).as_deref(), Some("note/xYz123"));
     }
 
     #[test]

@@ -225,7 +225,7 @@ fn format_json_str_array(items: &[String], out: &mut String) {
     out.push(']');
 }
 
-fn extract_written_entity_id(raw: &str) -> Option<String> {
+pub fn extract_written_entity_id(raw: &str) -> Option<String> {
     if let Ok(Some(node)) = parse_yaml_node(raw) {
         let find_id = |pairs: Vec<(ZeroStr, YNode)>| -> Option<String> {
             for (k, v) in pairs {
@@ -350,7 +350,7 @@ impl PromptSource for PttPromptSource {
         } else {
             format!("brev: add prompt {}", req.triggers.first().map(String::as_str).unwrap_or(""))
         };
-        let out = self.run_ptt(&["write", "--apply", "--message", &msg, "-"], Some(&payload))?;
+        let out = self.run_ptt(&["write", "--apply", "-", "--message", &msg], Some(&payload))?;
         Ok(req
             .id
             .clone()
@@ -367,7 +367,7 @@ impl PromptSource for PttPromptSource {
         json_escape(id, &mut payload);
         payload.push_str(",\"set\":{\"deleted\":true},\"unset\":[]}]");
         let msg = format!("brev: delete prompt {id}");
-        let _ = self.run_ptt(&["write", "--apply", "--message", &msg, "-"], Some(&payload))?;
+        let _ = self.run_ptt(&["write", "--apply", "-", "--message", &msg], Some(&payload))?;
         Ok(())
     }
 }
