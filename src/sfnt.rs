@@ -41,8 +41,9 @@ pub struct FontFace {
     ft: *mut c_void,
     adv_units: Vec<u16>,
     ascii_gid: [u16; 128],
+    ascii_adv: [u16; 128],
     ascii_kern: Box<[i16; 96 * 96]>,
-    pub upm: f32,
+    pub inv_upm: f32,
     pub ascent: f32,
 }
 
@@ -93,8 +94,12 @@ impl FontFace {
         };
         let adv_units: Vec<u16> = (0..nhm).map(|i| be_u16(&hmtx, i * 4)).collect();
         let mut ascii_gid = [0u16; 128];
-        for (cp, slot) in ascii_gid.iter_mut().enumerate() {
-            *slot = (unsafe { br_ft_glyph_id(ft, cp as u32) }) as u16;
+        let mut ascii_adv = [0u16; 128];
+        let fallback_adv = adv_units.last().copied().unwrap_or(0);
+        for cp in 0..128usize {
+            let gid = (unsafe { br_ft_glyph_id(ft, cp as u32) }) as u16;
+            ascii_gid[cp] = gid;
+            ascii_adv[cp] = adv_units.get(gid as usize).copied().unwrap_or(fallback_adv);
         }
         let gpos = Self::load_table(ft, *b"GPOS");
         let (mut ascii_kern, has_gpos_kern) = Self::bake_gpos_ascii_kern(&gpos, &ascii_gid);
@@ -118,8 +123,9 @@ impl FontFace {
             ft,
             adv_units,
             ascii_gid,
+            ascii_adv,
             ascii_kern,
-            upm: upm.max(1) as f32,
+            inv_upm: 1.0 / upm.max(1) as f32,
             ascent: asc as f32,
         })
     }
@@ -156,10 +162,10 @@ impl FontFace {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn h_advance_px(&self, gid: u16, px_size: f32) -> f32 {
         match self.adv_units.last() {
-            Some(&last) => self.adv_units.get(gid as usize).copied().unwrap_or(last) as f32 * (px_size / self.upm),
+            Some(&last) => self.adv_units.get(gid as usize).copied().unwrap_or(last) as f32 * (px_size * self.inv_upm),
             None => px_size * 0.5,
         }
     }
@@ -346,14 +352,19 @@ impl FontFace {
         (table, true)
     }
 
-    #[inline]
-    pub fn ascii_kern_px(&self, prev: char, ch: char, px_size: f32) -> f32 {
+    #[inline(always)]
+    pub fn ascii_kern_units(&self, prev: char, ch: char) -> i32 {
         let (a, b) = (prev as u32, ch as u32);
         if (32..128).contains(&a) && (32..128).contains(&b) {
-            self.ascii_kern[(a - 32) as usize * 96 + (b - 32) as usize] as f32 * (px_size / self.upm)
+            self.ascii_kern[(a - 32) as usize * 96 + (b - 32) as usize] as i32
         } else {
-            0.0
+            0
         }
+    }
+
+    #[inline(always)]
+    pub fn ascii_kern_px(&self, prev: char, ch: char, px_size: f32) -> f32 {
+        self.ascii_kern_units(prev, ch) as f32 * (px_size * self.inv_upm)
     }
 }
 
@@ -484,13 +495,19 @@ impl FontStack {
         (0, &self.sans, 0)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn pair_kern_px(&self, prev: char, ch: char, px_size: f32) -> f32 {
         self.sans.ascii_kern_px(prev, ch, px_size)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn char_step_px(&self, px_size: f32, prev: Option<char>, ch: char) -> f32 {
+        let cp = ch as u32;
+        if cp < 128 && self.sans.ascii_gid[cp as usize] != 0 {
+            let adv = self.sans.ascii_adv[cp as usize] as i32;
+            let kern = prev.map_or(0, |p| self.sans.ascii_kern_units(p, ch));
+            return (adv + kern) as f32 * (px_size * self.sans.inv_upm);
+        }
         let (_, f, gid) = self.resolve(ch);
         let kern = prev.map_or(0.0, |p| self.sans.ascii_kern_px(p, ch, px_size));
         kern + f.h_advance_px(gid, px_size)
@@ -512,8 +529,7 @@ impl FontStack {
         let mut w = 0.0f32;
         let mut right: Option<char> = None;
         for (i, ch) in s.char_indices().rev() {
-            let (_, f, gid) = self.resolve(ch);
-            let dw = f.h_advance_px(gid, px_size) + right.map_or(0.0, |r| self.sans.ascii_kern_px(ch, r, px_size));
+            let dw = self.char_step_px(px_size, None, ch) + right.map_or(0.0, |r| self.sans.ascii_kern_px(ch, r, px_size));
             if w + dw > max_w {
                 break;
             }

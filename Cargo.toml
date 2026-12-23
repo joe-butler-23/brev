@@ -7,7 +7,7 @@ edition = "2024"
 saphyr-parser = "0.4.1"
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true

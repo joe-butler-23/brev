@@ -82,6 +82,17 @@ const FG_LIST: [u8; 3] = [0x3b, 0x42, 0x52];            // #3b4252 (Nord1, 8.3:1
 const FG_DIM: [u8; 3] = [0x5c, 0x67, 0x7d];             // #5c677d (muted slate, 5.3:1)
 const URGENT: [u8; 3] = [0xb0, 0x43, 0x4e];             // #b0434e (Nord11 red, 5.2:1)
 
+#[inline(always)]
+fn div255(x: u32) -> u8 {
+    ((x + 1 + (x >> 8)) >> 8) as u8
+}
+
+#[inline(always)]
+fn premul_bgra(c: [u8; 4]) -> [u8; 4] {
+    let a = c[3] as u32;
+    [div255(c[0] as u32 * a), div255(c[1] as u32 * a), div255(c[2] as u32 * a), c[3]]
+}
+
 struct Canvas<'a> {
     buf: &'a mut [u8],
     pw: i32,
@@ -98,28 +109,48 @@ impl<'a> Canvas<'a> {
         let s = (py * self.pw + x0) as usize * 4;
         let e = (py * self.pw + x1) as usize * 4;
         let a = col[3] as u32;
+        let dsts = self.buf[s..e].as_chunks_mut::<4>().0;
         if a == 255 {
-            for dst in self.buf[s..e].as_chunks_mut::<4>().0 {
-                *dst = col;
-            }
+            dsts.fill(col);
         } else if a > 0 {
             let inv = 255 - a;
-            for dst in self.buf[s..e].as_chunks_mut::<4>().0 {
-                dst[0] = ((col[0] as u32 * a + dst[0] as u32 * inv) / 255) as u8;
-                dst[1] = ((col[1] as u32 * a + dst[1] as u32 * inv) / 255) as u8;
-                dst[2] = ((col[2] as u32 * a + dst[2] as u32 * inv) / 255) as u8;
-                dst[3] = (a + (dst[3] as u32 * inv) / 255) as u8;
+            let (b0, g0, r0) = (col[0] as u32 * a, col[1] as u32 * a, col[2] as u32 * a);
+            for dst in dsts {
+                dst[0] = div255(b0 + dst[0] as u32 * inv);
+                dst[1] = div255(g0 + dst[1] as u32 * inv);
+                dst[2] = div255(r0 + dst[2] as u32 * inv);
+                dst[3] = (a + div255(dst[3] as u32 * inv) as u32) as u8;
             }
         }
     }
 
+    #[inline]
+    fn write_span(&mut self, py: i32, x0: i32, x1: i32, premul: [u8; 4]) {
+        if x1 <= x0 {
+            return;
+        }
+        let s = (py * self.pw + x0) as usize * 4;
+        let e = (py * self.pw + x1) as usize * 4;
+        self.buf[s..e].as_chunks_mut::<4>().0.fill(premul);
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, bgra: [u8; 4], border: Option<(f32, [u8; 3])>) {
+    fn fill_rrect_impl(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        bgra: [u8; 4],
+        border: Option<(f32, [u8; 3])>,
+        clear_bg: bool,
+    ) {
         let (fx0, fy0) = (x * self.scale, y * self.scale);
         let (fx1, fy1) = ((x + w) * self.scale, (y + h) * self.scale);
         let (x0, y0) = (fx0.floor() as i32, fy0.floor() as i32);
         let (x1, y1) = (fx1.ceil() as i32, fy1.ceil() as i32);
-        if r <= 0.0 && border.is_none() {
+        if r <= 0.0 && border.is_none() && !clear_bg {
             let (xs, xe) = (x0.max(0), x1.min(self.pw));
             for py in y0.max(0)..y1.min(self.ph) {
                 self.blend_span(py, xs, xe, bgra);
@@ -130,6 +161,7 @@ impl<'a> Canvas<'a> {
         let (cx0, cy0) = (fx0 + rs, fy0 + rs);
         let (cx1, cy1) = (fx1 - rs, fy1 - rs);
         let bws = border.map_or(0.0, |(bw, _)| bw * self.scale);
+        let bg_pm = premul_bgra(bgra);
 
         let mid_x0 = (cx0.max(fx0 + bws) + 1.5).ceil() as i32;
         let mid_x1 = (cx1.min(fx1 - bws) - 1.5).floor() as i32;
@@ -146,7 +178,11 @@ impl<'a> Canvas<'a> {
             while px < xe {
                 if span_ok && px == mid_x0.max(xs) && mid_x1.min(xe) > px {
                     let se = mid_x1.min(xe);
-                    self.blend_span(py, px, se, bgra);
+                    if clear_bg {
+                        self.write_span(py, px, se, bg_pm);
+                    } else {
+                        self.blend_span(py, px, se, bgra);
+                    }
                     px = se;
                     continue;
                 }
@@ -173,11 +209,22 @@ impl<'a> Canvas<'a> {
                             col[3] = (col[3] as f32 * (1.0 - bt) + 255.0 * bt * oa) as u8;
                         }
                     }
-                    self.blend_span(py, px, px + 1, col);
+                    if clear_bg {
+                        self.write_span(py, px, px + 1, premul_bgra(col));
+                    } else {
+                        self.blend_span(py, px, px + 1, col);
+                    }
+                } else if clear_bg {
+                    self.write_span(py, px, px + 1, [0, 0, 0, 0]);
                 }
                 px += 1;
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, bgra: [u8; 4], border: Option<(f32, [u8; 3])>) {
+        self.fill_rrect_impl(x, y, w, h, r, bgra, border, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -194,7 +241,7 @@ impl<'a> Canvas<'a> {
         text: &str,
     ) -> f32 {
         let pxs = px_size * self.scale;
-        let base_y = (y * self.scale + fonts.sans.ascent * (pxs / fonts.sans.upm)).round() as i32;
+        let base_y = (y * self.scale + fonts.sans.ascent * (pxs * fonts.sans.inv_upm)).round() as i32;
         let mut pen_x = x * self.scale;
         let limit_x = (x + max_w) * self.scale;
         let ell_adv = fonts.get_cached('…', pxs, 0).0.adv;
@@ -238,14 +285,13 @@ impl<'a> Canvas<'a> {
         active: bool,
         ta: &TextArea,
     ) {
-        let pxs = px_size * self.scale;
-        let cap_px = (max_w - 6.0).max(20.0) * self.scale;
-        let view_start = fonts.fit_tail_start(pxs, &ta.text[..ta.cursor], cap_px);
+        let cap = (max_w - 6.0).max(20.0);
+        let view_start = fonts.fit_tail_start(px_size, &ta.text[..ta.cursor], cap);
         if active && let Some((sa, sb)) = ta.selection() {
             let a = sa.max(view_start);
             if sb > a {
-                let sx0 = fonts.measure_px(pxs, &ta.text[view_start..a]) / self.scale;
-                let sx1 = (fonts.measure_px(pxs, &ta.text[view_start..sb]) / self.scale).min(max_w);
+                let sx0 = fonts.measure_px(px_size, &ta.text[view_start..a]);
+                let sx1 = fonts.measure_px(px_size, &ta.text[view_start..sb]).min(max_w);
                 if sx1 > sx0 {
                     self.fill_rrect(x + sx0, y - 1.0, sx1 - sx0, px_size + 4.0, 2.0, SEL_BG, None);
                 }
@@ -253,7 +299,7 @@ impl<'a> Canvas<'a> {
         }
         self.draw_line(fonts, px_size, x, y, max_w, rgb, 0, rgb, &ta.text[view_start..]);
         if active {
-            let cx = (fonts.measure_px(pxs, &ta.text[view_start..ta.cursor]) / self.scale).round();
+            let cx = fonts.measure_px(px_size, &ta.text[view_start..ta.cursor]).round();
             self.fill_rrect((x + cx).min(x + max_w - 2.0), y - 1.0, 2.0, px_size + 3.0, 0.0, caret_bgra, None);
         }
     }
@@ -273,9 +319,8 @@ impl<'a> Canvas<'a> {
         active: bool,
         ta: &TextArea,
     ) {
-        let pxs = BODY_FONT_PX * self.scale;
         let wrap_w = w - 6.0;
-        let lines = wrap_lines(&ta.text, wrap_w, |prev, ch| fonts.char_step_px(pxs, prev, ch) / self.scale);
+        let lines = wrap_lines(&ta.text, wrap_w, |prev, ch| fonts.char_step_px(BODY_FONT_PX, prev, ch));
         let sel = if active { ta.selection() } else { None };
         let (cur_r, _) = cursor_to_rc(&ta.text, &lines, ta.cursor);
 
@@ -290,12 +335,12 @@ impl<'a> Canvas<'a> {
                 let x0 = if sa <= lr.start {
                     0.0
                 } else {
-                    fonts.measure_px(pxs, &ta.text[lr.start..sa]) / self.scale
+                    fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..sa])
                 };
                 let x1 = if sb >= lr.end {
-                    fonts.measure_px(pxs, &ta.text[lr.start..lr.end]) / self.scale
+                    fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..lr.end])
                 } else {
-                    fonts.measure_px(pxs, &ta.text[lr.start..sb]) / self.scale
+                    fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..sb])
                 };
                 if x1 > x0 {
                     self.fill_rrect(x + x0, row_y, (x1 - x0).min(w - x0), BODY_LINE_H - 2.0, 2.0, SEL_BG, None);
@@ -306,7 +351,7 @@ impl<'a> Canvas<'a> {
             self.draw_line(fonts, BODY_FONT_PX, x, row_y + 1.0, w + 8.0, rgb, 0, rgb, &ta.text[lr.start..lr.end]);
 
             if active && r == cur_r {
-                let cx = (x + (fonts.measure_px(pxs, &ta.text[lr.start..ta.cursor]) / self.scale).round()).min(x + w - 2.0);
+                let cx = (x + fonts.measure_px(BODY_FONT_PX, &ta.text[lr.start..ta.cursor]).round()).min(x + w - 2.0);
                 self.fill_rrect(cx, row_y, 2.0, BODY_LINE_H - 3.0, 0.0, caret_bgra, None);
             }
         }
@@ -321,26 +366,40 @@ impl<'a> Canvas<'a> {
     }
 
     fn blit_mask(&mut self, x0: i32, y0: i32, w: usize, h: usize, alpha: &[u8], rgb: [u8; 3]) {
-        for gy in 0..h {
-            let py = y0 + gy as i32;
-            if py < 0 || py >= self.ph {
-                continue;
-            }
-            let row_off = gy * w;
-            for gx in 0..w {
-                let px = x0 + gx as i32;
-                if px < 0 || px >= self.pw {
+        let gy_s = (-y0).max(0) as usize;
+        let gy_e = (self.ph - y0).max(0).min(h as i32) as usize;
+        let gx_s = (-x0).max(0) as usize;
+        let gx_e = (self.pw - x0).max(0).min(w as i32) as usize;
+        if gy_s >= gy_e || gx_s >= gx_e {
+            return;
+        }
+        let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
+        let (r32, g32, b32) = (r as u32, g as u32, b as u32);
+        let span_px = gx_e - gx_s;
+        let dst_x0 = (x0 + gx_s as i32) as usize;
+        let stride = self.pw as usize;
+
+        for gy in gy_s..gy_e {
+            let py = (y0 + gy as i32) as usize;
+            let d_off = (py * stride + dst_x0) * 4;
+            let a_off = gy * w + gx_s;
+            let dst_row = self.buf[d_off..d_off + span_px * 4].as_chunks_mut::<4>().0;
+            let a_row = &alpha[a_off..a_off + span_px];
+            for (dst, &ab) in dst_row.iter_mut().zip(a_row) {
+                if ab == 0 {
                     continue;
                 }
-                let a = alpha[row_off + gx] as u32;
-                if a == 0 {
+                if ab == 255 {
+                    dst[0] = b;
+                    dst[1] = g;
+                    dst[2] = r;
                     continue;
                 }
-                let idx = ((py * self.pw + px) * 4) as usize;
+                let a = ab as u32;
                 let inv = 255 - a;
-                self.buf[idx] = ((rgb[2] as u32 * a + self.buf[idx] as u32 * inv) / 255) as u8;
-                self.buf[idx + 1] = ((rgb[1] as u32 * a + self.buf[idx + 1] as u32 * inv) / 255) as u8;
-                self.buf[idx + 2] = ((rgb[0] as u32 * a + self.buf[idx + 2] as u32 * inv) / 255) as u8;
+                dst[0] = div255(b32 * a + dst[0] as u32 * inv);
+                dst[1] = div255(g32 * a + dst[1] as u32 * inv);
+                dst[2] = div255(r32 * a + dst[2] as u32 * inv);
             }
         }
     }
@@ -711,11 +770,10 @@ impl Engine {
         let s = self.wl.scale();
         let (pw, ph) = (W * s, H * s);
         let slice = self.wl.ensure_canvas(pw, ph);
-        slice.fill(0);
 
         let mut c = Canvas { buf: slice, pw: pw as i32, ph: ph as i32, scale: s as f32 };
         let caret_bgra = [ACCENT[2], ACCENT[1], ACCENT[0], 255];
-        c.fill_rrect(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)));
+        c.fill_rrect_impl(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)), true);
 
         // --- Top Search Bar (pixel-aligned integers) ---
         let search_border = if self.focus == Focus::Search { (1.0, ACCENT) } else { (1.0, BORDER_DIM) };
@@ -860,7 +918,7 @@ impl Engine {
                 c.draw_edit_line(fonts, 12.0, tx, tag_y, max_tag_w, ACCENT_HI, caret_bgra, true, &self.draft.tags);
             }
         } else if !self.draft.tags.text.is_empty() {
-            let tw = (fonts.measure_px(12.0 * s as f32, &self.draft.tags.text) / s as f32).min(max_tag_w).round();
+            let tw = fonts.measure_px(12.0, &self.draft.tags.text).min(max_tag_w).round();
             let tx = RIGHT_X + RIGHT_W - tw - 14.0;
             let col = if self.draft.read_only { FG_DIM } else { ACCENT_HI };
             c.draw_line(fonts, 12.0, tx, tag_y, max_tag_w, col, 0, col, &self.draft.tags.text);
@@ -1053,10 +1111,8 @@ impl Engine {
                 let eff = match self.focus {
                     Focus::Body => {
                         let fonts = self.fonts.as_deref();
-                        let scale = self.wl.scale() as f32;
-                        let pxs = BODY_FONT_PX * scale;
                         self.draft.body.handle_key(&kp, BODY_W - 6.0, BODY_VIS_ROWS, &mut self.wl, |prev, ch| {
-                            fonts.map_or(8.0, |fs| fs.char_step_px(pxs, prev, ch) / scale)
+                            fonts.map_or(8.0, |fs| fs.char_step_px(BODY_FONT_PX, prev, ch))
                         })
                     }
                     Focus::Triggers => self.draft.triggers.handle_key_single(&kp, &mut self.wl, true),
@@ -1750,8 +1806,8 @@ mod tests {
         });
         assert_eq!(inf_steps, 0, "End/INFINITY cursor lookup must not measure glyphs");
 
-        // Real system font fidelity: hmtx+GPOS wrap + fit_tail_start on a 909+ char prompt must be sub-millisecond.
-        if let Ok(fs) = FontStack::load_system() {
+        // Real system font fidelity: hmtx+GPOS wrap + fit_tail_start + full 624x356 frame render timing.
+        if let Ok(mut fs) = FontStack::load_system() {
             let t0 = Instant::now();
             let flines = wrap_lines(&long, 456.0, |p, c| fs.char_step_px(14.0, p, c));
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1763,7 +1819,30 @@ mod tests {
                 let prev_i = long[..tail_i].char_indices().next_back().unwrap().0;
                 assert!(fs.measure_px(14.0, &long[prev_i..]) > 120.0);
             }
-            eprintln!("REAL_FONT_WRAP_1092_CHARS_MS={elapsed_ms:.4}");
+            let mut ta = TextArea::default();
+            ta.set_text(&long);
+            let mut fb = vec![0u8; (W * H * 4) as usize];
+            let caret_bgra = [ACCENT[2], ACCENT[1], ACCENT[0], 255];
+            // Warm glyph cache once, then measure 100 steady-state full-popup software frames
+            for _ in 0..2 {
+                let mut c = Canvas { buf: &mut fb, pw: W as i32, ph: H as i32, scale: 1.0 };
+                c.fill_rrect_impl(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)), true);
+                c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 6.0, SURFACE, Some((1.0, ACCENT)));
+                c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, Some((1.0, ACCENT)));
+                c.draw_textarea(&mut fs, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, true, &ta);
+            }
+            let ft0 = Instant::now();
+            let f_iters = 100u32;
+            for _ in 0..f_iters {
+                let mut c = Canvas { buf: &mut fb, pw: W as i32, ph: H as i32, scale: 1.0 };
+                c.fill_rrect_impl(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)), true);
+                c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 6.0, SURFACE, Some((1.0, ACCENT)));
+                c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, Some((1.0, ACCENT)));
+                c.draw_textarea(&mut fs, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, true, &ta);
+            }
+            let frame_ms = ft0.elapsed().as_secs_f64() * 1000.0 / f_iters as f64;
+            eprintln!("REAL_FONT_WRAP_1092_CHARS_MS={elapsed_ms:.4}  STEADY_FULL_FRAME_MS={frame_ms:.4}");
+            assert!(frame_ms < 2.0, "steady full-frame render took {frame_ms:.3} ms (expected < 2 ms)");
         }
     }
 

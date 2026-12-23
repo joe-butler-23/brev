@@ -47,7 +47,7 @@ unsafe extern "C" {
     fn xkb_state_serialize_mods(st: *mut XkbState, components: u32) -> u32;
     fn xkb_state_key_get_one_sym(st: *mut XkbState, key: u32) -> u32;
     fn xkb_state_key_get_utf8(st: *mut XkbState, key: u32, buf: *mut i8, size: usize) -> i32;
-    fn xkb_state_mod_name_is_active(st: *mut XkbState, name: *const i8, type_: u32) -> i32;
+    fn xkb_keymap_mod_get_index(km: *mut XkbKeymap, name: *const i8) -> u32;
 }
 
 #[repr(C)]
@@ -132,10 +132,31 @@ impl KeyPress {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ModMasks {
+    ctrl: u32,
+    alt: u32,
+    shift: u32,
+    logo: u32,
+    chord: u32,
+}
+
+impl ModMasks {
+    fn from_keymap(km: *mut XkbKeymap) -> Self {
+        let bit = |name: &std::ffi::CStr| {
+            let idx = unsafe { xkb_keymap_mod_get_index(km, name.as_ptr()) };
+            if idx < 32 { 1u32 << idx } else { 0 }
+        };
+        let (ctrl, alt, shift, logo) = (bit(c"Control"), bit(c"Mod1"), bit(c"Shift"), bit(c"Mod4"));
+        Self { ctrl, alt, shift, logo, chord: ctrl | alt | logo }
+    }
+}
+
 pub struct XkbCore {
     ctx: *mut XkbContext,
     km: *mut XkbKeymap,
     wl_st: *mut XkbState,
+    mod_masks: ModMasks,
     pub keymap_gen: u64,
     pub wl_locked_mods: u32,
     pub wl_group: u32,
@@ -150,6 +171,7 @@ impl XkbCore {
             ctx,
             km: ptr::null_mut(),
             wl_st: ptr::null_mut(),
+            mod_masks: ModMasks::default(),
             keymap_gen: 0,
             wl_locked_mods: 0,
             wl_group: 0,
@@ -171,6 +193,7 @@ impl XkbCore {
         let km = unsafe { xkb_keymap_new_from_names(self.ctx, &names, 0) };
         if !km.is_null() {
             self.wl_st = unsafe { xkb_state_new(km) };
+            self.mod_masks = ModMasks::from_keymap(km);
             self.km = km;
             self.keymap_gen = 1;
         }
@@ -216,6 +239,7 @@ impl XkbCore {
                 }
                 self.km = km;
                 self.wl_st = st;
+                self.mod_masks = ModMasks::from_keymap(km);
                 self.keymap_gen += 1;
             } else {
                 unsafe { xkb_keymap_unref(km) };
@@ -235,7 +259,7 @@ impl XkbCore {
     }
 
     pub fn translate_wl_key(&self, evdev_code: u32) -> Option<KeyPress> {
-        (!self.wl_st.is_null()).then(|| Self::translate(self.wl_st, evdev_code))
+        (!self.wl_st.is_null()).then(|| Self::translate(self.wl_st, self.mod_masks, evdev_code))
     }
 
     pub fn new_device_state(&self) -> *mut XkbState {
@@ -250,7 +274,7 @@ impl XkbCore {
         }
     }
 
-    fn translate(st: *mut XkbState, evdev_code: u32) -> KeyPress {
+    fn translate(st: *mut XkbState, mm: ModMasks, evdev_code: u32) -> KeyPress {
         let xkb_kc = evdev_code + 8;
         let sym = unsafe { xkb_state_key_get_one_sym(st, xkb_kc) };
         let mut raw = [0i8; 16];
@@ -260,11 +284,11 @@ impl XkbCore {
         for i in 0..len {
             utf8[i] = raw[i] as u8;
         }
-        let mod_on = |m: &[u8]| unsafe { xkb_state_mod_name_is_active(st, m.as_ptr() as *const i8, XKB_STATE_MODS_EFFECTIVE) > 0 };
-        let mods = (if mod_on(b"Control\0") { MOD_CTRL } else { 0 })
-            | (if mod_on(b"Mod1\0") { MOD_ALT } else { 0 })
-            | (if mod_on(b"Shift\0") { MOD_SHIFT } else { 0 })
-            | (if mod_on(b"Mod4\0") { MOD_LOGO } else { 0 });
+        let eff = unsafe { xkb_state_serialize_mods(st, XKB_STATE_MODS_EFFECTIVE) };
+        let mods = (if (eff & mm.ctrl) != 0 { MOD_CTRL } else { 0 })
+            | (if (eff & mm.alt) != 0 { MOD_ALT } else { 0 })
+            | (if (eff & mm.shift) != 0 { MOD_SHIFT } else { 0 })
+            | (if (eff & mm.logo) != 0 { MOD_LOGO } else { 0 });
         KeyPress {
             raw_code: evdev_code,
             sym,
@@ -297,6 +321,7 @@ pub struct PhysKbd {
     pub fd: i32,
     pub pointer_only: bool,
     st: *mut XkbState,
+    mod_masks: ModMasks,
     keymap_gen: u64,
     mod_gen: u64,
     held_keys: [u64; 4],
@@ -309,6 +334,7 @@ impl PhysKbd {
             fd,
             pointer_only,
             st: if pointer_only { ptr::null_mut() } else { core.new_device_state() },
+            mod_masks: core.mod_masks,
             keymap_gen: core.keymap_gen,
             mod_gen: core.mod_gen,
             held_keys: [0; 4],
@@ -324,6 +350,7 @@ impl PhysKbd {
                 unsafe { xkb_state_unref(self.st) };
             }
             self.st = core.new_device_state();
+            self.mod_masks = core.mod_masks;
             self.keymap_gen = core.keymap_gen;
             self.mod_gen = core.mod_gen;
             // Replay any physically depressed keys onto the newly compiled XkbState so held Shift/Ctrl survive reload!
@@ -355,11 +382,8 @@ impl PhysKbd {
 
     #[inline]
     pub fn any_chord_mod_active(&self) -> bool {
-        if self.st.is_null() {
-            return false;
-        }
-        let on = |m: &[u8]| unsafe { xkb_state_mod_name_is_active(self.st, m.as_ptr() as *const i8, XKB_STATE_MODS_EFFECTIVE) > 0 };
-        on(b"Control\0") || on(b"Mod1\0") || on(b"Mod4\0")
+        !self.st.is_null()
+            && (unsafe { xkb_state_serialize_mods(self.st, XKB_STATE_MODS_EFFECTIVE) } & self.mod_masks.chord) != 0
     }
 
     #[inline]
@@ -385,7 +409,7 @@ impl PhysKbd {
         let xkb_kc = code as u32 + 8;
         match val {
             1 => {
-                let kp = XkbCore::translate(self.st, code as u32);
+                let kp = XkbCore::translate(self.st, self.mod_masks, code as u32);
                 unsafe { xkb_state_update_key(self.st, xkb_kc, 1) };
                 Some(kp)
             }
@@ -393,7 +417,7 @@ impl PhysKbd {
                 unsafe { xkb_state_update_key(self.st, xkb_kc, 0) };
                 None
             }
-            2 => Some(XkbCore::translate(self.st, code as u32)),
+            2 => Some(XkbCore::translate(self.st, self.mod_masks, code as u32)),
             _ => None,
         }
     }
