@@ -817,7 +817,7 @@ impl SopsSecretSource {
 
 pub fn select_prompt_source() -> (Box<dyn PromptSource>, SopsSecretSource) {
     let explicit = std::env::var("BREV_SOURCE").ok().map(|s| s.to_ascii_lowercase());
-    let has_yaml_env = std::env::var_os("BREV_YAML_DIR").is_some() || std::env::var_os("ESPANSO_CONFIG_DIR").is_some();
+    let has_yaml_env = std::env::var_os("BREV_YAML_DIR").is_some();
 
     let use_yaml = match explicit.as_deref() {
         Some("yaml") => true,

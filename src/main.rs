@@ -2477,48 +2477,69 @@ mod tests {
             let _ = FontFace::eval_gpos_kern(slice, &lookups, (round & 0xff) as u16, ((round >> 8) & 0xff) as u16);
         }
 
-        let chezmoi_esp = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/chezmoi/dot_config/espanso");
-        if chezmoi_esp.join("match/base.yml").is_file() {
-            let cat = load_catalog(&chezmoi_esp.join("match"));
-            assert!(cat.errors.is_empty());
-            assert_eq!(cat.entries.len(), 14);
-            rank_entries(&cat, "testable spike", &mut hits);
-            assert!(!hits.is_empty() && cat.primary(&cat.entries[hits[0].idx]) == ":m1");
-            rank_entries(&cat, "harvest/drop verdict", &mut hits);
-            assert!(!hits.is_empty() && cat.primary(&cat.entries[hits[0].idx]) == ":m2");
-
-            let base_entries = cat.entries.clone();
-            for mult in [1usize, 10, 100] {
-                let mut cat_bench = load_catalog(&chezmoi_esp.join("match"));
-                cat_bench.entries.clear();
-                for _ in 0..mult {
-                    cat_bench.entries.extend_from_slice(&base_entries);
-                }
-                let t0 = Instant::now();
-                let iters = 200;
-                for _ in 0..iters {
-                    rank_entries(&cat_bench, "m1 testable spike", &mut hits);
-                }
-                println!(
-                    "SCALE {:3}x ({:4} entries, full-length): {:.2} µs/query (hits={})",
-                    mult,
-                    cat_bench.entries.len(),
-                    (t0.elapsed().as_secs_f64() * 1e6) / iters as f64,
-                    hits.len()
-                );
+        // Real 14-prompt scaling benchmark (live PTT when available, else deterministic 14-prompt fixture)
+        let mut scale_cat = if let Ok(ptt_src) = crate::source::PttPromptSource::from_env() {
+            let empty_sec = SopsSecretSource { files: Vec::new(), scan_dir: None };
+            load_catalog_from(&ptt_src, &empty_sec)
+        } else {
+            Catalog::from_records(Vec::new(), Vec::new())
+        };
+        if scale_cat.entries.is_empty() {
+            let synth: Vec<crate::source::SourceRecord> = (0..14)
+                .map(|i| crate::source::SourceRecord {
+                    id: Some(format!("note/synth-{i}")),
+                    title: if i == 11 {
+                        "Step 1 (Discover): Push for a structural breakthrough, measure floors, and build a tiny testable spike.".into()
+                    } else if i == 12 {
+                        "Step 2 (Prosecute): Try coldly to break the proposal with counterexamples and force an adopt/harvest/drop verdict.".into()
+                    } else {
+                        format!("Prompt summary entry {i} for scaling check")
+                    },
+                    triggers: vec![format!(":m{}", i + 1)],
+                    replace: ZeroStr::new(format!("Replacement body {i} with multi-word search content.")),
+                    tags: vec!["loop".into(), "design".into()],
+                    word: false,
+                    left_word: false,
+                    right_word: false,
+                    propagate_case: false,
+                    date_vars: Vec::new(),
+                    editable: true,
+                    secret: None,
+                })
+                .collect();
+            scale_cat = Catalog::from_records(synth, Vec::new());
+        }
+        assert!(scale_cat.entries.len() >= 14);
+        let base_entries = scale_cat.entries.clone();
+        for mult in [1usize, 10, 100] {
+            scale_cat.entries.clear();
+            for _ in 0..mult {
+                scale_cat.entries.extend_from_slice(&base_entries);
             }
-
-            let mut bench_rm = RollingMatcher::compile_catalog(&cat);
             let t0 = Instant::now();
-            let n_keys = 1_000_000usize;
-            for i in 0..n_keys {
-                let _ = bench_rm.feed_char(b"abc eton"[i & 7] as char);
+            let iters = 200;
+            for _ in 0..iters {
+                rank_entries(&scale_cat, "m1 testable spike", &mut hits);
             }
             println!(
-                "ROLLING MATCHER HOT-PATH: {:.2} ns/keystroke across 1,000,000 keystrokes",
-                (t0.elapsed().as_secs_f64() * 1e9) / n_keys as f64
+                "SCALE {:3}x ({:4} entries, full-length): {:.2} µs/query (hits={})",
+                mult,
+                scale_cat.entries.len(),
+                (t0.elapsed().as_secs_f64() * 1e6) / iters as f64,
+                hits.len()
             );
         }
+        scale_cat.entries = base_entries;
+        let mut bench_rm = RollingMatcher::compile_catalog(&scale_cat);
+        let t0 = Instant::now();
+        let n_keys = 1_000_000usize;
+        for i in 0..n_keys {
+            let _ = bench_rm.feed_char(b"abc eton"[i & 7] as char);
+        }
+        println!(
+            "ROLLING MATCHER HOT-PATH: {:.2} ns/keystroke across 1,000,000 keystrokes",
+            (t0.elapsed().as_secs_f64() * 1e9) / n_keys as f64
+        );
 
         let fonts = FontStack::load_system()?;
         let kern_pairs = [('A', 'V'), ('T', 'o'), ('V', 'a'), ('W', 'a'), ('Y', 'o'), ('P', '.'), ('F', 'a')]

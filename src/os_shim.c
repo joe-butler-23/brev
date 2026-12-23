@@ -343,7 +343,6 @@ int br_inotify_drain_cfg(int ifd) {
                     (nl > 5 && strcmp(nm + nl - 5, ".yaml") == 0) ||
                     strcmp(nm, "ptt.db") == 0 ||
                     strcmp(nm, "ptt.db-wal") == 0 ||
-                    strstr(nm, "espanso") != NULL ||
                     strstr(nm, "rendered") != NULL ||
                     (ev->mask & IN_ISDIR) != 0
                 )) {
@@ -413,7 +412,7 @@ int br_evdev_open_input(const char *path, int *fd_out, uint64_t *rdev_out) {
     }
     char name[128] = {0};
     if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
-        if (strcmp(name, "Espanso virtual device") == 0 || strcmp(name, "brev-vkbd") == 0) {
+        if (strcmp(name, "brev-vkbd") == 0) {
             close(fd);
             return -1;
         }

@@ -482,9 +482,6 @@ pub fn match_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("BREV_YAML_DIR") {
         return PathBuf::from(d);
     }
-    if let Some(d) = std::env::var_os("ESPANSO_CONFIG_DIR") {
-        return PathBuf::from(d).join("match");
-    }
     PathBuf::from(std::env::var_os("HOME").expect("HOME unset")).join(".config/brev")
 }
 
