@@ -858,12 +858,12 @@ impl Engine {
         let _ = Command::new("sh")
             .args([
                 "-c",
-                "exec app2unit -s a -t service -- kitty -- $1 \"$2\" 2>/dev/null || exec kitty -- $1 \"$2\"",
+                "(app2unit -s a -t service -- kitty -- $1 \"$2\" 2>/dev/null || kitty -- $1 \"$2\") >/dev/null 2>&1 &",
                 "brev-edit",
                 &ed,
             ])
             .arg(&target)
-            .spawn();
+            .status();
         self.close_popup(PostCloseAction::None);
     }
 
@@ -1685,6 +1685,9 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
 fn dump_json() {
     let (source, secrets) = select_prompt_source();
     let cat = load_catalog_from(source.as_ref(), &secrets);
+    for err in &cat.errors {
+        eprintln!("brev: {err}");
+    }
     let mut out = String::from("[");
     for (i, e) in cat.entries.iter().enumerate() {
         if i > 0 {
@@ -2032,6 +2035,17 @@ mod tests {
         // Verify exact `ptt --format json write --apply` response entityId extraction
         let write_resp = r#"{"status":"applied","writeId":"abc","operations":[{"entityId":"note/xYz123","status":"applied","changedFields":["title"]}]}"#;
         assert_eq!(crate::source::extract_written_entity_id(write_resp).as_deref(), Some("note/xYz123"));
+
+        // Verify br_harden_process() does not break synchronous child process collection (no SA_NOCLDWAIT ECHILD!)
+        unsafe { br_harden_process() };
+        if let Ok(ptt_src) = crate::source::PttPromptSource::from_env() {
+            let mut errs = Vec::new();
+            let _ = ptt_src.load(&mut errs);
+            assert!(
+                !errs.iter().any(|e| e.contains("wait failed") || e.contains("No child processes")),
+                "PttPromptSource::load hit child-reaping failure after br_harden_process: {errs:?}"
+            );
+        }
     }
 
     #[test]

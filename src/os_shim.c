@@ -34,14 +34,6 @@ void br_harden_process(void) {
     }
     struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
     setrlimit(RLIMIT_CORE, &rl);
-
-    /* Auto-reap spawned editor children (`Alt+E`) without `<defunct>` zombies. */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = SIG_IGN;
-    sa.sa_flags = SA_NOCLDWAIT;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGCHLD, &sa, NULL);
 }
 
 int br_check_runtime_dir(const char *path) {
