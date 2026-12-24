@@ -472,6 +472,7 @@ struct UiState {
     sel: usize,
     scroll: usize,
     mode: OverlayMode,
+    body_dragging: bool,
     notice: String,
     notice_is_err: bool,
 }
@@ -484,6 +485,7 @@ impl UiState {
             sel: 0,
             scroll: 0,
             mode: OverlayMode::Browse { reveal_secret: false },
+            body_dragging: false,
             notice: String::new(),
             notice_is_err: false,
         }
@@ -494,6 +496,7 @@ impl UiState {
         self.sel = 0;
         self.scroll = 0;
         self.mode = OverlayMode::Browse { reveal_secret: false };
+        self.body_dragging = false;
         self.notice.clear();
         self.notice_is_err = false;
         self.refilter(cat);
@@ -790,6 +793,90 @@ impl UiState {
             }
         }
     }
+
+    fn in_body_box(x: f32, y: f32) -> bool {
+        (RIGHT_X..=RIGHT_X + RIGHT_W).contains(&x) && (56.0..=BODY_Y + BODY_H + 8.0).contains(&y)
+    }
+
+    fn step_pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        shift: bool,
+        clicks: u8,
+        cat: &Catalog,
+        step_w: impl FnMut(char) -> f32,
+    ) -> bool {
+        self.body_dragging = false;
+        if Self::in_body_box(x, y) {
+            self.notice.clear();
+            self.notice_is_err = false;
+            let mut extend = shift;
+            if matches!(self.mode, OverlayMode::Browse { .. }) {
+                self.enter_edit(cat, EditField::Body);
+                extend = false;
+            }
+            if let OverlayMode::Edit { field, draft } = &mut self.mode {
+                *field = EditField::Body;
+                draft.body.hit_xy(x - BODY_X, y - BODY_Y, BODY_W - 6.0, BODY_LINE_H, BODY_VIS_ROWS, extend, clicks, step_w);
+                self.body_dragging = clicks == 1;
+            }
+            return true;
+        }
+        if matches!(self.mode, OverlayMode::Browse { .. })
+            && (LEFT_X..=LEFT_X + LEFT_W).contains(&x)
+            && (56.0..56.0 + VISIBLE_ROWS as f32 * 32.0).contains(&y)
+        {
+            let row = self.scroll + ((y - 56.0) / 32.0) as usize;
+            if row < self.hits.len() && row != self.sel {
+                self.sel = row;
+                self.clamp_list();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn step_pointer_move(&mut self, x: f32, y: f32, step_w: impl FnMut(char) -> f32) -> bool {
+        if !self.body_dragging {
+            return false;
+        }
+        if let OverlayMode::Edit { field: EditField::Body, draft } = &mut self.mode {
+            return draft.body.hit_xy(x - BODY_X, y - BODY_Y, BODY_W - 6.0, BODY_LINE_H, BODY_VIS_ROWS, true, 1, step_w);
+        }
+        false
+    }
+
+    fn step_pointer_up(&mut self) -> bool {
+        if !self.body_dragging {
+            return false;
+        }
+        self.body_dragging = false;
+        if let OverlayMode::Edit { draft, .. } = &mut self.mode
+            && draft.body.sel_anchor == Some(draft.body.cursor)
+        {
+            draft.body.sel_anchor = None;
+        }
+        false
+    }
+
+    fn step_pointer_scroll(&mut self, x: f32, y: f32, delta: i32, step_w: impl FnMut(char) -> f32) -> bool {
+        if Self::in_body_box(x, y)
+            && let OverlayMode::Edit { draft, .. } = &mut self.mode
+        {
+            return draft.body.scroll_by(delta * 3, BODY_W - 6.0, BODY_VIS_ROWS, step_w);
+        }
+        if matches!(self.mode, OverlayMode::Browse { .. }) && self.hits.len() > VISIBLE_ROWS {
+            let max_s = self.hits.len() - VISIBLE_ROWS;
+            let next = (self.scroll as isize + delta as isize).clamp(0, max_s as isize) as usize;
+            if next != self.scroll {
+                self.scroll = next;
+                self.sel = self.sel.clamp(self.scroll, (self.scroll + VISIBLE_ROWS - 1).min(self.hits.len() - 1));
+                return true;
+            }
+        }
+        false
+    }
 }
 
 struct Engine {
@@ -924,6 +1011,7 @@ impl Engine {
         self.stop_repeat();
         self.dirty_frame = false;
         self.ui.mode = OverlayMode::Browse { reveal_secret: false };
+        self.ui.body_dragging = false;
         self.ui.query.clear();
         self.ui.notice.clear();
         self.ui.notice_is_err = false;
@@ -1170,15 +1258,14 @@ impl Engine {
     fn fire_entry(&mut self, idx: usize, backspaces: usize, tail: &str) {
         let Some(ent) = self.cat.entries.get(idx) else { return };
         let exp = self.cat.expand_ephemeral(ent);
-        let is_secret = ent.is_secret();
         let res = if tail.is_empty() {
-            self.wl.inject_expansion(backspaces, &exp, is_secret)
+            self.wl.inject_expansion(backspaces, &exp)
         } else {
             let mut combined = String::with_capacity(exp.len() + tail.len());
             combined.push_str(&exp);
             combined.push_str(tail);
             let z = ZeroStr::new(combined);
-            self.wl.inject_expansion(backspaces, &z, is_secret)
+            self.wl.inject_expansion(backspaces, &z)
         };
         if let Err(e) = res {
             eprintln!("brev: expand failed: {e}");
@@ -1266,6 +1353,32 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
                     eng.stop_repeat();
                 }
             }
+            WlEvent::PointerDown { x, y, shift, clicks } if eng.wl.overlay_open() => {
+                let fonts = eng.fonts.as_deref();
+                if eng.ui.step_pointer_down(x, y, shift, clicks, &eng.cat, |ch| {
+                    fonts.map_or(8.0, |fs| fs.char_step_px(BODY_FONT_PX, ch))
+                }) {
+                    eng.dirty_frame = true;
+                }
+            }
+            WlEvent::PointerMove { x, y } if eng.wl.overlay_open() => {
+                let fonts = eng.fonts.as_deref();
+                if eng.ui.step_pointer_move(x, y, |ch| fonts.map_or(8.0, |fs| fs.char_step_px(BODY_FONT_PX, ch))) {
+                    eng.dirty_frame = true;
+                }
+            }
+            WlEvent::PointerUp => {
+                if eng.ui.step_pointer_up() {
+                    eng.dirty_frame = true;
+                }
+            }
+            WlEvent::PointerScroll { x, y, delta } if eng.wl.overlay_open() => {
+                let fonts = eng.fonts.as_deref();
+                if eng.ui.step_pointer_scroll(x, y, delta, |ch| fonts.map_or(8.0, |fs| fs.char_step_px(BODY_FONT_PX, ch))) {
+                    eng.dirty_frame = true;
+                }
+            }
+            WlEvent::PointerDown { .. } | WlEvent::PointerMove { .. } | WlEvent::PointerScroll { .. } => {}
             WlEvent::Key(kp) => {
                 if !eng.wl.overlay_open() {
                     eng.stop_repeat();
@@ -1843,30 +1956,68 @@ mod tests {
                 );
             }
         }
-        println!("PASS: Pure UiState::step invariants + secret guards + 5,000-step randomized fuzz walk");
+        // Mouse selection in prompt box using real IBMPlexSans proportional metrics
+        let fonts = FontStack::load_system().expect("IBMPlexSans required");
+        let step = |ch: char| fonts.char_step_px(BODY_FONT_PX, ch);
+        ui.reset(&cat);
+        // Select editable entry (`:e0` -> "Editable body line 0 for popup UI verification.")
+        let e0_pos = ui.hits.iter().position(|h| cat.primary(&cat.entries[h.idx]) == ":e0").unwrap();
+        ui.sel = e0_pos;
+        // 1) Click+drag across "body" directly from Browse mode
+        let x0 = BODY_X + fonts.measure_px(BODY_FONT_PX, "Editable ");
+        let x1 = BODY_X + fonts.measure_px(BODY_FONT_PX, "Editable body");
+        assert!(ui.step_pointer_down(x0, BODY_Y + 4.0, false, 1, &cat, step));
+        assert!(ui.step_pointer_move(x1, BODY_Y + 4.0, step));
+        ui.step_pointer_up();
+        if let OverlayMode::Edit { field: EditField::Body, draft } = &ui.mode {
+            let (a, b) = draft.body.selection().expect("drag should create selection");
+            assert_eq!(&draft.body.text[a..b], "body");
+        } else {
+            panic!("clicking prompt box in Browse mode should enter Body edit");
+        }
+        // Ctrl+C copies exact mouse-selected slice
+        ui.step(key(b'c' as u32, 1, ""), &cat, &mut clip, step);
+        assert_eq!(clip.0.as_deref(), Some(b"body".as_slice()));
+        // 2) Shift+click extends selection to end of "line"
+        let x2 = BODY_X + fonts.measure_px(BODY_FONT_PX, "Editable body line");
+        assert!(ui.step_pointer_down(x2, BODY_Y + 4.0, true, 1, &cat, step));
+        ui.step_pointer_up();
+        if let OverlayMode::Edit { draft, .. } = &ui.mode {
+            let (a, b) = draft.body.selection().unwrap();
+            assert_eq!(&draft.body.text[a..b], "body line");
+        }
+        // 3) Double-click selects word "Editable", triple-click selects whole line
+        let xh = BODY_X + fonts.measure_px(BODY_FONT_PX, "Ed");
+        assert!(ui.step_pointer_down(xh, BODY_Y + 4.0, false, 2, &cat, step));
+        if let OverlayMode::Edit { draft, .. } = &ui.mode {
+            let (a, b) = draft.body.selection().unwrap();
+            assert_eq!(&draft.body.text[a..b], "Editable");
+        }
+        assert!(ui.step_pointer_down(xh, BODY_Y + 4.0, false, 3, &cat, step));
+        if let OverlayMode::Edit { draft, .. } = &ui.mode {
+            let (a, b) = draft.body.selection().unwrap();
+            assert_eq!(&draft.body.text[a..b], "Editable body line 0 for popup UI verification.");
+        }
+        // 4) Clicking prompt box on a SOPS secret refuses edit mode
+        ui.reset(&cat);
+        let sec_pos = ui.hits.iter().position(|h| cat.entries[h.idx].is_secret()).unwrap();
+        ui.sel = sec_pos;
+        ui.step_pointer_down(BODY_X + 10.0, BODY_Y + 4.0, false, 1, &cat, step);
+        assert!(matches!(ui.mode, OverlayMode::Browse { .. }), "secret must remain non-editable on mouse click");
+
+        println!("PASS: Pure UiState::step invariants + secret guards + mouse selection + 5,000-step randomized fuzz walk");
     }
 
     #[test]
     fn vkbd_safe_evdev_xkb_roundtrip_and_fuzz() {
-        use crate::wayland::{
-            PASTE_MIN_CHARS, VkbdOp, XkbCore, plan_paste_ops, plan_type_ops, replay_vkbd_through_xkb, should_use_paste,
-        };
+        use crate::wayland::{VkbdOp, XkbCore, plan_type_ops, replay_vkbd_through_xkb};
 
         // Real UK `gb` keymap straight from libxkbcommon (zero hand-rolled key tables or XKB strings).
         let xkb = XkbCore::new_default_gb();
         let inv = xkb.inv();
         let raw_km = xkb.raw_keymap();
         assert!(!raw_km.is_empty());
-        assert!(inv.bksp > 0 && inv.tab > 0 && inv.ret > 0 && inv.ctrl_key > 0 && inv.shift_key > 0);
-
-        // 0. Routing policy invariants: secrets & non-text clipboards (e.g. PNG screenshots) NEVER use clipboard paste.
-        assert!(!should_use_paste(500, true, true, true, false), "secret must NEVER route to clipboard");
-        assert!(!should_use_paste(500, false, true, true, false), "non-keymap secret must still NEVER route to clipboard");
-        assert!(!should_use_paste(500, true, false, true, true), "non-text clipboard (e.g. PNG) must NOT be clobbered");
-        assert!(!should_use_paste(PASTE_MIN_CHARS - 1, true, false, true, false), "short GB snippet must type directly");
-        assert!(!should_use_paste(500, true, false, false, false), "missing ext_data_control must fall back to typing");
-        assert!(should_use_paste(PASTE_MIN_CHARS, true, false, true, false), "long non-secret must paste");
-        assert!(should_use_paste(5, false, false, true, false), "non-keymap Unicode non-secret must paste");
+        assert!(inv.bksp > 0 && inv.tab > 0 && inv.ret > 0 && inv.shift_key > 0);
 
         // 1. All 95 printable ASCII chars PLUS UK `£`, `¬`, `€` must invert from the real `gb` keymap and roundtrip 100%.
         let mut all_gb = String::with_capacity(110);
@@ -1900,21 +2051,13 @@ mod tests {
                     assert!(ev < 108, "evdev {ev} enters forbidden 108..255 collision range for {sample:?}");
                 }
             }
-            let (decoded, pastes, bksp, lefts, final_mods) =
+            let (decoded, bksp, final_mods) =
                 replay_vkbd_through_xkb(raw_km, &ops).expect("libxkbcommon gb replay failed");
             assert_eq!(decoded, sample, "live gb XKB roundtrip mismatch");
-            assert_eq!((pastes, bksp, lefts, final_mods), (0, 3, 0, 0));
+            assert_eq!((bksp, final_mods), (3, 0));
         }
 
-        // 2. Universal Ctrl+Shift+V paste chord decoded through real libxkbcommon against the live `gb` keymap.
-        plan_paste_ops(inv, 4, &mut ops);
-        let (pdec, pastes, pbk, plf, pmod) =
-            replay_vkbd_through_xkb(raw_km, &ops).expect("Ctrl+Shift+V XKB replay failed");
-        assert!(pdec.is_empty());
-        assert_eq!(pastes, 1, "paste chord must decode as exact Ctrl+Shift+V");
-        assert_eq!((pbk, plf, pmod), (4, 0, 0));
-
-        // 3. 5,000-string randomized fuzz test over all printable ASCII + UK £/¬/€ + \n/\t:
+        // 2. 5,000-string randomized fuzz test over all printable ASCII + UK £/¬/€ + \n/\t:
         // every emitted evdev code is strictly < 108, modifiers balanced, and every 50th string verified via real libxkbcommon.
         let mut rng = 0xD1B5_4A32_D192_ED03u64;
         let t_plan = Instant::now();
@@ -1955,38 +2098,14 @@ mod tests {
             }
             assert_eq!((shift_down, l3_down), (0, 0));
             if round % 50 == 0 {
-                let (dec, _, bk, lf, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
+                let (dec, bk, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
                 assert_eq!(dec, s);
-                assert_eq!((bk, lf, fm), (round % 5, 0, 0));
+                assert_eq!((bk, fm), (round % 5, 0));
             }
         }
         let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
-
-        // 4. Exhaustive fidelity check across EVERY live PTT prompt (100% of user's real catalog).
-        let mut live_checked = 0usize;
-        if let Ok(ptt_src) = PttPromptSource::from_env() {
-            let empty_sec = SopsSecretSource { file: None };
-            let live_cat = load_catalog_from(&ptt_src, &empty_sec);
-            for ent in &live_cat.entries {
-                let exp = live_cat.expand_ephemeral(ent);
-                let all_in_km = inv.can_type_all(&exp);
-                let char_count = exp.chars().count();
-                if should_use_paste(char_count, all_in_km, ent.is_secret(), true, false) {
-                    plan_paste_ops(inv, 0, &mut ops);
-                    let (_, pastes, _, _, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
-                    assert_eq!((pastes, fm), (1, 0), "paste failed for {}", live_cat.primary(ent));
-                } else {
-                    assert!(all_in_km, "prompt {} routed to typing with unmapped char", live_cat.primary(ent));
-                    plan_type_ops(inv, 0, &exp, &mut ops);
-                    let (dec, _, _, _, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
-                    assert_eq!(dec, &*exp, "GB XKB mismatch on live prompt {}", live_cat.primary(ent));
-                    assert_eq!(fm, 0);
-                }
-                live_checked += 1;
-            }
-        }
         println!(
-            "PASS: Live GB libxkbcommon inversion + Ctrl+Shift+V paste + {live_checked} live PTT prompts + 5,000-string fuzz ({total_chars} chars in {plan_ms:.2} ms)"
+            "PASS: Live GB libxkbcommon inversion fallback + 5,000-string fuzz ({total_chars} chars in {plan_ms:.2} ms)"
         );
     }
 
@@ -2017,8 +2136,15 @@ mod tests {
             reader.read_line(&mut line).unwrap();
             assert_eq!(line.trim(), "GO", "harness did not reply GO for {trig}: {line:?}");
 
+            // Simulate REAL trigger deletion: type trigger via vkbd, then expand with backspaces = trig.chars().count()!
+            let bksp = if std::env::var_os("BREV_E2E_BKSP").is_some() {
+                wl.inject_expansion(0, trig).unwrap();
+                trig.chars().count()
+            } else {
+                0
+            };
             let t0 = Instant::now();
-            wl.inject_expansion(0, &exp, ent.is_secret())
+            wl.inject_expansion(bksp, &exp)
                 .unwrap_or_else(|e| panic!("inject_expansion failed on {trig}: {e}"));
             let inject_ms = t0.elapsed().as_secs_f64() * 1000.0;
 

@@ -284,15 +284,6 @@ int br_pipe_cloexec(int out_fds[2]) {
     return pipe2(out_fds, O_CLOEXEC);
 }
 
-int br_poll_readable(int fd, int timeout_ms) {
-    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-    int r;
-    do {
-        r = poll(&pfd, 1, timeout_ms);
-    } while (r < 0 && errno == EINTR);
-    return r;
-}
-
 int br_epoll_create(void) {
     return epoll_create1(EPOLL_CLOEXEC);
 }

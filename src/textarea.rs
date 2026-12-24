@@ -498,4 +498,51 @@ impl TextArea {
         }
         EditEffect::Unchanged
     }
+
+    /// Maps box-relative `(rel_x, rel_y)` directly via `wrap_lines` + `rx_to_cursor` (single/double/triple click & drag).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_xy(
+        &mut self,
+        rel_x: f32,
+        rel_y: f32,
+        max_w: f32,
+        line_h: f32,
+        vis_rows: usize,
+        extend: bool,
+        clicks: u8,
+        mut step_w: impl FnMut(char) -> f32,
+    ) -> bool {
+        let prev = (self.cursor, self.sel_anchor, self.scroll_row);
+        let lines = wrap_lines(&self.text, max_w, &mut step_w);
+        let vis_r = (rel_y / line_h.max(1.0)).floor().clamp(-1.0, vis_rows as f32) as isize;
+        let row = (self.scroll_row as isize + vis_r).clamp(0, lines.len().saturating_sub(1) as isize) as usize;
+        let off = rx_to_cursor(&self.text, &lines, row, rel_x.max(0.0), &mut step_w);
+        if clicks == 2 {
+            let is_w = |c: char| c.is_alphanumeric() || c == '_';
+            let a = self.text[..off].char_indices().rev().take_while(|&(_, c)| is_w(c)).last().map_or(off, |(i, _)| i);
+            let b = self.text[off..].char_indices().take_while(|&(_, c)| is_w(c)).last().map_or(off, |(i, c)| off + i + c.len_utf8());
+            self.sel_anchor = (a != b).then_some(a);
+            self.cursor = b;
+        } else if clicks >= 3 {
+            let a = self.text[..off].rfind('\n').map_or(0, |i| i + 1);
+            let b = self.text[off..].find('\n').map_or(self.text.len(), |i| off + i);
+            self.sel_anchor = (a != b).then_some(a);
+            self.cursor = b;
+        } else {
+            self.update_anchor(extend);
+            self.cursor = off;
+        }
+        self.preferred_x = None;
+        self.clamp_scroll(row, lines.len(), vis_rows);
+        prev != (self.cursor, self.sel_anchor, self.scroll_row)
+    }
+
+    pub fn scroll_by(&mut self, delta: i32, max_w: f32, vis_rows: usize, step_w: impl FnMut(char) -> f32) -> bool {
+        let lines = wrap_lines(&self.text, max_w, step_w);
+        let max_scroll = lines.len().saturating_sub(vis_rows.max(1));
+        let next = (self.scroll_row as isize + delta as isize).clamp(0, max_scroll as isize) as usize;
+        let changed = next != self.scroll_row;
+        self.scroll_row = next;
+        changed
+    }
 }

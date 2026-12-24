@@ -22,7 +22,6 @@ unsafe extern "C" {
     fn br_write_all(fd: i32, buf: *const u8, len: usize) -> isize;
     fn br_read_pipe_timeout(fd: i32, buf: *mut u8, cap: usize, timeout_ms: i32) -> isize;
     fn br_pipe_cloexec(out_fds: *mut i32) -> i32;
-    fn br_poll_readable(fd: i32, timeout_ms: i32) -> i32;
     fn br_monotonic_ms() -> u32;
     fn br_bzero(ptr: *mut u8, len: usize);
 
@@ -102,7 +101,6 @@ pub const XKB_KEY_PAGE_DOWN: u32 = 0xff56;
 pub const XKB_KEY_END: u32 = 0xff57;
 pub const XKB_KEY_KP_ENTER: u32 = 0xff8d;
 pub const XKB_KEY_SHIFT_L: u32 = 0xffe1;
-pub const XKB_KEY_CONTROL_L: u32 = 0xffe3;
 pub const XKB_KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 pub const XKB_KEY_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
 
@@ -199,8 +197,6 @@ pub struct KeyMapInv {
     pub bksp: u32,
     pub tab: u32,
     pub ret: u32,
-    pub ctrl_key: u32,
-    pub ctrl_mask: u32,
     pub shift_key: u32,
     pub shift_mask: u32,
     pub level3_key: u32,
@@ -211,7 +207,6 @@ impl KeyMapInv {
     fn from_keymap(km: *mut XkbKeymap, mm: ModMasks) -> Self {
         let mut inv = Self {
             chars: HashMap::with_capacity(128),
-            ctrl_mask: mm.ctrl,
             shift_mask: mm.shift,
             level3_mask: mm.level3,
             ..Self::default()
@@ -239,7 +234,6 @@ impl KeyMapInv {
                         XKB_KEY_BACKSPACE if inv.bksp == 0 => inv.bksp = ev,
                         XKB_KEY_TAB if inv.tab == 0 => inv.tab = ev,
                         XKB_KEY_RETURN if inv.ret == 0 => inv.ret = ev,
-                        XKB_KEY_CONTROL_L if inv.ctrl_key == 0 => inv.ctrl_key = ev,
                         XKB_KEY_SHIFT_L if inv.shift_key == 0 => inv.shift_key = ev,
                         XKB_KEY_ISO_LEVEL3_SHIFT if inv.level3_key == 0 => inv.level3_key = ev,
                         _ => {}
@@ -272,11 +266,6 @@ impl KeyMapInv {
             }
         }
         inv
-    }
-
-    pub fn can_type_all(&self, text: &str) -> bool {
-        text.chars()
-            .all(|ch| matches!(ch, '\n' | '\r' | '\t') || self.chars.contains_key(&ch))
     }
 }
 
@@ -423,6 +412,11 @@ impl XkbCore {
 
     pub fn translate_wl_key(&self, evdev_code: u32) -> Option<KeyPress> {
         (!self.wl_st.is_null()).then(|| Self::translate(self.wl_st, self.mod_masks, evdev_code))
+    }
+
+    pub fn shift_held(&self) -> bool {
+        !self.wl_st.is_null()
+            && (unsafe { xkb_state_serialize_mods(self.wl_st, XKB_STATE_MODS_EFFECTIVE) } & self.mod_masks.shift) != 0
     }
 
     pub fn new_device_state(&self) -> *mut XkbState {
@@ -641,11 +635,14 @@ enum ObjKind {
     ShmBuffer,
     Surface,
     Seat,
+    Pointer,
     Keyboard,
     LayerShell,
     LayerSurface,
     VirtualKeyboardMgr,
     VirtualKeyboard,
+    InputMethodMgr,
+    InputMethod,
     DataControlMgr,
     DataControlDevice,
     DataControlSource,
@@ -708,6 +705,10 @@ pub enum WlEvent {
     Closed,
     Key(KeyPress),
     KeyRelease(u32),
+    PointerDown { x: f32, y: f32, shift: bool, clicks: u8 },
+    PointerMove { x: f32, y: f32 },
+    PointerUp,
+    PointerScroll { x: f32, y: f32, delta: i32 },
     Leave,
     SessionLocked,
     FocusChanged,
@@ -759,11 +760,17 @@ struct WlCore {
     compositor_id: u32,
     shm_id: u32,
     seat_id: u32,
+    ptr_id: u32,
     kbd_id: u32,
     layer_shell_id: u32,
     vkbd_mgr_id: u32,
     vkbd_id: u32,
     vkbd_km_gen: u64,
+    im_mgr_id: u32,
+    im_id: u32,
+    im_pend_active: bool,
+    im_active: bool,
+    im_serial: u32,
     dc_mgr_id: u32,
     dc_dev_id: u32,
     lock_mgr_id: u32,
@@ -783,9 +790,15 @@ struct WlCore {
     pending_offer: (u32, u8),
     sel_offer: (u32, u8),
     own_clipboard: Option<(u32, ZeroBytes)>,
-    clipboard_sends: u64,
 
     scale: u32,
+    ptr_on_overlay: bool,
+    ptr_down: bool,
+    ptr_x: f32,
+    ptr_y: f32,
+    ptr_last_click_ms: u32,
+    ptr_last_click_xy: (f32, f32),
+    ptr_clicks: u8,
     overlay: Option<OverlaySurface>,
 }
 
@@ -926,6 +939,9 @@ impl WlCore {
                 "zwp_virtual_keyboard_manager_v1" if self.vkbd_mgr_id == 0 => {
                     self.vkbd_mgr_id = self.bind_global(name, iface, 1, ObjKind::VirtualKeyboardMgr);
                 }
+                "zwp_input_method_manager_v2" if self.im_mgr_id == 0 => {
+                    self.im_mgr_id = self.bind_global(name, iface, 1, ObjKind::InputMethodMgr);
+                }
                 "ext_data_control_manager_v1" if self.dc_mgr_id == 0 => {
                     self.dc_mgr_id = self.bind_global(name, iface, 1, ObjKind::DataControlMgr);
                 }
@@ -1007,6 +1023,24 @@ impl WlCore {
             return;
         }
 
+        if kind == ObjKind::InputMethod && oid == self.im_id {
+            match op {
+                0 => self.im_pend_active = true,
+                1 => self.im_pend_active = false,
+                5 => {
+                    self.im_active = self.im_pend_active;
+                    self.im_serial = self.im_serial.wrapping_add(1);
+                }
+                6 => {
+                    self.im_active = false;
+                    self.im_id = 0;
+                    self.tx.req(oid, 6, &[]);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if kind == ObjKind::LockNotif {
             if op == 0 {
                 self.session_locked = true;
@@ -1018,9 +1052,71 @@ impl WlCore {
         }
 
         if kind == ObjKind::Seat && op == 0 {
-            if (u32_at(0) & 2) != 0 && self.kbd_id == 0 {
+            let caps = u32_at(0);
+            if (caps & 1) != 0 && self.ptr_id == 0 {
+                self.ptr_id = self.alloc_id(ObjKind::Pointer);
+                self.tx.req(self.seat_id, 0, &[Arg::U(self.ptr_id)]);
+            }
+            if (caps & 2) != 0 && self.kbd_id == 0 {
                 self.kbd_id = self.alloc_id(ObjKind::Keyboard);
                 self.tx.req(self.seat_id, 1, &[Arg::U(self.kbd_id)]);
+            }
+            return;
+        }
+
+        if kind == ObjKind::Pointer && oid == self.ptr_id {
+            match op {
+                0 => {
+                    let on_ov = self.overlay.as_ref().is_some_and(|o| o.surface_id == u32_at(4));
+                    self.ptr_on_overlay = on_ov;
+                    if on_ov {
+                        self.ptr_x = u32_at(8) as i32 as f32 / 256.0;
+                        self.ptr_y = u32_at(12) as i32 as f32 / 256.0;
+                    }
+                }
+                1 => self.ptr_on_overlay = false,
+                2 if self.ptr_on_overlay || self.ptr_down => {
+                    self.ptr_x = u32_at(4) as i32 as f32 / 256.0;
+                    self.ptr_y = u32_at(8) as i32 as f32 / 256.0;
+                    if self.ptr_down {
+                        self.events.push_back(WlEvent::PointerMove { x: self.ptr_x, y: self.ptr_y });
+                    }
+                }
+                3 if u32_at(8) == 0x110 => {
+                    let (t, state) = (u32_at(4), u32_at(12));
+                    if state == 1 && self.ptr_on_overlay {
+                        let near = (self.ptr_x - self.ptr_last_click_xy.0).abs() <= 6.0
+                            && (self.ptr_y - self.ptr_last_click_xy.1).abs() <= 6.0;
+                        self.ptr_clicks = if t.wrapping_sub(self.ptr_last_click_ms) <= 400 && near {
+                            (self.ptr_clicks % 3) + 1
+                        } else {
+                            1
+                        };
+                        self.ptr_last_click_ms = t;
+                        self.ptr_last_click_xy = (self.ptr_x, self.ptr_y);
+                        self.ptr_down = true;
+                        self.events.push_back(WlEvent::PointerDown {
+                            x: self.ptr_x,
+                            y: self.ptr_y,
+                            shift: self.xkb.shift_held(),
+                            clicks: self.ptr_clicks,
+                        });
+                    } else if state == 0 && self.ptr_down {
+                        self.ptr_down = false;
+                        self.events.push_back(WlEvent::PointerUp);
+                    }
+                }
+                4 if self.ptr_on_overlay && u32_at(4) == 0 => {
+                    let v = u32_at(8) as i32;
+                    if v != 0 {
+                        self.events.push_back(WlEvent::PointerScroll {
+                            x: self.ptr_x,
+                            y: self.ptr_y,
+                            delta: if v > 0 { 1 } else { -1 },
+                        });
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -1160,7 +1256,6 @@ impl WlCore {
                         br_write_all(wfd, data.0.as_ptr(), data.0.len());
                         br_close(wfd);
                     }
-                    self.clipboard_sends = self.clipboard_sends.wrapping_add(1);
                 }
             } else if op == 1
                 && self.own_clipboard.as_ref().is_some_and(|&(id, _)| id == oid)
@@ -1205,11 +1300,17 @@ impl WaylandEngine {
                 compositor_id: 0,
                 shm_id: 0,
                 seat_id: 0,
+                ptr_id: 0,
                 kbd_id: 0,
                 layer_shell_id: 0,
                 vkbd_mgr_id: 0,
                 vkbd_id: 0,
                 vkbd_km_gen: 0,
+                im_mgr_id: 0,
+                im_id: 0,
+                im_pend_active: false,
+                im_active: false,
+                im_serial: 0,
                 dc_mgr_id: 0,
                 dc_dev_id: 0,
                 lock_mgr_id: 0,
@@ -1225,8 +1326,14 @@ impl WaylandEngine {
                 pending_offer: (0, 0),
                 sel_offer: (0, 0),
                 own_clipboard: None,
-                clipboard_sends: 0,
                 scale: 1,
+                ptr_on_overlay: false,
+                ptr_down: false,
+                ptr_x: 0.0,
+                ptr_y: 0.0,
+                ptr_last_click_ms: 0,
+                ptr_last_click_xy: (0.0, 0.0),
+                ptr_clicks: 0,
                 overlay: None,
             },
         };
@@ -1237,6 +1344,10 @@ impl WaylandEngine {
         if eng.c.vkbd_mgr_id != 0 && eng.c.seat_id != 0 {
             eng.c.vkbd_id = eng.c.alloc_id(ObjKind::VirtualKeyboard);
             eng.c.tx.req(eng.c.vkbd_mgr_id, 0, &[Arg::U(eng.c.seat_id), Arg::U(eng.c.vkbd_id)]);
+        }
+        if eng.c.im_mgr_id != 0 && eng.c.seat_id != 0 {
+            eng.c.im_id = eng.c.alloc_id(ObjKind::InputMethod);
+            eng.c.tx.req(eng.c.im_mgr_id, 0, &[Arg::U(eng.c.seat_id), Arg::U(eng.c.im_id)]);
         }
         if eng.c.lock_mgr_id != 0 {
             eng.c.lock_notif_id = eng.c.alloc_id(ObjKind::LockNotif);
@@ -1394,6 +1505,8 @@ impl WaylandEngine {
     }
 
     pub fn close_overlay(&mut self) {
+        self.c.ptr_on_overlay = false;
+        self.c.ptr_down = false;
         let Some(ov) = self.c.overlay.take() else { return };
         if let Some(gid) = ov.grab_id {
             self.c.tx.req(gid, 3, &[]);
@@ -1555,22 +1668,7 @@ impl crate::textarea::Clipboard for WaylandEngine {
     }
 }
 
-// --- Live-Keymap Virtual Keyboard & Universal Shift+Insert Clipboard-Paste Planner ---
-
-/// Non-secret expansions at or above this character count (or containing chars outside the live keymap)
-/// use instant `Shift+Insert` paste; shorter snippets, secrets, and non-text-clipboard expansions type directly.
-pub const PASTE_MIN_CHARS: usize = 24;
-
-#[inline]
-pub const fn should_use_paste(
-    char_count: usize,
-    all_in_keymap: bool,
-    is_secret: bool,
-    has_dc: bool,
-    has_nontext_clip: bool,
-) -> bool {
-    !is_secret && has_dc && !has_nontext_clip && (!all_in_keymap || char_count >= PASTE_MIN_CHARS)
-}
+// --- Unified Wayland Text Injector (`zwp_input_method_v2::commit_string` + Live-`gb` `vkbd` Fallback) ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VkbdOp {
@@ -1630,31 +1728,9 @@ pub fn plan_type_ops(inv: &KeyMapInv, backspaces: usize, text: &str, out: &mut V
     transition_mods(inv, &mut mods, 0, out);
 }
 
-/// Universal `Ctrl+Shift+V` clipboard paste chord: pastes plain-text CLIPBOARD in both Kitty/terminals and Brave/Chromium/GUI.
-pub fn plan_paste_ops(inv: &KeyMapInv, backspaces: usize, out: &mut Vec<VkbdOp>) {
-    out.clear();
-    for _ in 0..backspaces {
-        out.push(VkbdOp::Key(inv.bksp, 1));
-        out.push(VkbdOp::Key(inv.bksp, 0));
-    }
-    let Some(&(v_ev, _)) = inv.chars.get(&'v') else { return };
-    out.push(VkbdOp::Key(inv.ctrl_key, 1));
-    out.push(VkbdOp::Key(inv.shift_key, 1));
-    out.push(VkbdOp::Mods(inv.ctrl_mask | inv.shift_mask));
-    out.push(VkbdOp::Key(v_ev, 1));
-    out.push(VkbdOp::Key(v_ev, 0));
-    out.push(VkbdOp::Key(inv.shift_key, 0));
-    out.push(VkbdOp::Key(inv.ctrl_key, 0));
-    out.push(VkbdOp::Mods(0));
-}
-
 /// Replays a compiled XKB keymap + `VkbdOp` stream through real `libxkbcommon` (zero-proxy verification helper).
-/// Returns `(typed_utf8, ctrl_shift_v_count, backspaces, left_arrows, final_mods)`.
 #[cfg(test)]
-pub fn replay_vkbd_through_xkb(
-    keymap_nul: &[u8],
-    ops: &[VkbdOp],
-) -> Result<(String, usize, usize, usize, u32), String> {
+pub fn replay_vkbd_through_xkb(keymap_nul: &[u8], ops: &[VkbdOp]) -> Result<(String, usize, u32), String> {
     let ctx = unsafe { xkb_context_new(0) };
     if ctx.is_null() {
         return Err("xkb_context_new failed".into());
@@ -1673,12 +1749,8 @@ pub fn replay_vkbd_through_xkb(
         }
         return Err("xkb_state_new failed".into());
     }
-    let mm = ModMasks::from_keymap(km);
-    let paste_mods = mm.ctrl | mm.shift;
     let mut out = String::new();
-    let mut pastes = 0usize;
     let mut bksp = 0usize;
-    let mut lefts = 0usize;
     let mut cur_mods = 0u32;
     for &op in ops {
         match op {
@@ -1690,12 +1762,8 @@ pub fn replay_vkbd_through_xkb(
                 let sym = unsafe { xkb_state_key_get_one_sym(st, ev + 8) };
                 match sym {
                     XKB_KEY_BACKSPACE => bksp += 1,
-                    XKB_KEY_LEFT => lefts += 1,
                     XKB_KEY_RETURN => out.push('\n'),
                     XKB_KEY_TAB => out.push('\t'),
-                    s if (s == b'v' as u32 || s == b'V' as u32) && (cur_mods & paste_mods) == paste_mods => {
-                        pastes += 1;
-                    }
                     0xfe03 | 0xffe1..=0xffee => {}
                     _ => {
                         let mut raw = [0i8; 16];
@@ -1715,12 +1783,10 @@ pub fn replay_vkbd_through_xkb(
         xkb_keymap_unref(km);
         xkb_context_unref(ctx);
     }
-    Ok((out, pastes, bksp, lefts, cur_mods))
+    Ok((out, bksp, cur_mods))
 }
 
 impl WaylandEngine {
-    // --- Live-Keymap Virtual Keyboard + Universal Shift+Insert Paste Injector ---
-
     fn send_vkbd_ops(&mut self, ops: &[VkbdOp]) -> Result<(), String> {
         let mut uploaded: Option<(*mut u8, usize)> = None;
         if self.c.vkbd_km_gen != self.c.xkb.keymap_gen {
@@ -1765,69 +1831,10 @@ impl WaylandEngine {
         res
     }
 
-    fn wait_clipboard_send(&mut self, sends_before: u64, timeout_ms: u32) {
-        let mut last_send = sends_before;
-        let deadline = unsafe { br_monotonic_ms() }.wrapping_add(timeout_ms);
-        let mut quiet_deadline: Option<u32> = None;
-        loop {
-            if self.c.own_clipboard.is_none() {
-                break;
-            }
-            if self.c.clipboard_sends != last_send {
-                last_send = self.c.clipboard_sends;
-                // Keep source live briefly after a read so multi-pass readers (Chromium/Brave Ozone)
-                // finish follow-up `wl_data_offer.receive()` calls before we restore the previous clipboard.
-                quiet_deadline = Some(unsafe { br_monotonic_ms() }.wrapping_add(25));
-            }
-            let now = unsafe { br_monotonic_ms() };
-            let rem_total = deadline.wrapping_sub(now);
-            if rem_total == 0 || rem_total > timeout_ms {
-                break;
-            }
-            let wait_ms = match quiet_deadline {
-                Some(qd) => {
-                    let rem_q = qd.wrapping_sub(now);
-                    if rem_q == 0 || rem_q > 25 {
-                        break;
-                    }
-                    rem_q.min(rem_total)
-                }
-                None => rem_total,
-            };
-            let r = unsafe { br_poll_readable(self.c.fd, wait_ms as i32) };
-            if r <= 0 {
-                if quiet_deadline.is_some() {
-                    break;
-                }
-                if r < 0 {
-                    break;
-                }
-                continue;
-            }
-            if self.pump_nonblocking().is_err() {
-                break;
-            }
-        }
-    }
-
-    fn inject_paste(&mut self, backspaces: usize, text: &str) -> Result<(), String> {
-        let prev_clip = self.read_clipboard();
-        self.set_clipboard(text.as_bytes().to_vec());
-        let _ = self.roundtrip();
-        let sends_before = self.c.clipboard_sends;
-
-        let mut ops = Vec::with_capacity(backspaces * 2 + 8);
-        plan_paste_ops(self.c.xkb.inv(), backspaces, &mut ops);
-        self.send_vkbd_ops(&ops)?;
-        self.wait_clipboard_send(sends_before, 250);
-
-        if let Some(old) = prev_clip {
-            self.set_clipboard(old);
-        }
-        Ok(())
-    }
-
-    pub fn inject_expansion(&mut self, backspaces: usize, text: &str, is_secret: bool) -> Result<(), String> {
+    /// Commits arbitrary UTF-8 atomically via `zwp_input_method_v2::commit_string` (0 clipboard, 0 keycodes, works
+    /// identically for Kitty, Brave, secrets, and while holding PNG screenshots), falling back to live-`gb` `vkbd`
+    /// only for non-IME surfaces.
+    pub fn inject_expansion(&mut self, backspaces: usize, text: &str) -> Result<(), String> {
         let _ = self.pump_nonblocking();
         if self.c.session_locked {
             return Ok(());
@@ -1835,23 +1842,40 @@ impl WaylandEngine {
         if self.c.vkbd_id == 0 {
             return Err("Compositor did not bind zwp_virtual_keyboard_v1".into());
         }
-        let char_count = text.chars().count();
-        let all_in_keymap = self.c.xkb.inv().can_type_all(text);
-        let has_dc = self.c.dc_mgr_id != 0 && self.c.dc_dev_id != 0;
-        let has_nontext_clip = self.c.own_clipboard.is_none() && self.c.sel_offer.0 != 0 && self.c.sel_offer.1 == 0;
-        if should_use_paste(char_count, all_in_keymap, is_secret, has_dc, has_nontext_clip) {
-            self.inject_paste(backspaces, text)
-        } else {
-            let mut ops = Vec::with_capacity(backspaces * 2 + text.len() * 3);
-            plan_type_ops(self.c.xkb.inv(), backspaces, text, &mut ops);
-            self.send_vkbd_ops(&ops)
+        if self.c.im_id != 0 && self.c.im_active {
+            if backspaces > 0 {
+                let mut ops = Vec::with_capacity(backspaces * 2);
+                plan_type_ops(self.c.xkb.inv(), backspaces, "", &mut ops);
+                self.send_vkbd_ops(&ops)?;
+                let _ = self.pump_nonblocking();
+            }
+            // `libwayland` single-message wire limit is 4096 bytes; chunk on UTF-8 boundaries at <= 3800 bytes.
+            let mut rest = text;
+            while !rest.is_empty() && self.c.im_id != 0 && self.c.im_active {
+                let mut n = rest.len().min(3800);
+                while !rest.is_char_boundary(n) {
+                    n -= 1;
+                }
+                let (chunk, tail) = rest.split_at(n);
+                self.c.tx.req(self.c.im_id, 0, &[Arg::S(chunk)]);
+                self.c.tx.req(self.c.im_id, 3, &[Arg::U(self.c.im_serial)]);
+                self.roundtrip()?;
+                rest = tail;
+            }
+            return Ok(());
         }
+        let mut ops = Vec::with_capacity(backspaces * 2 + text.len() * 3);
+        plan_type_ops(self.c.xkb.inv(), backspaces, text, &mut ops);
+        self.send_vkbd_ops(&ops)
     }
 }
 
 impl Drop for WaylandEngine {
     fn drop(&mut self) {
         self.close_overlay();
+        if self.c.im_id != 0 {
+            self.c.tx.req(self.c.im_id, 6, &[]);
+        }
         if self.c.vkbd_id != 0 {
             self.c.tx.req(self.c.vkbd_id, 3, &[]);
         }
