@@ -960,6 +960,7 @@ impl Engine {
                 if self.kbds.iter().any(PhysKbd::any_key_held) {
                     self.pending_popup_expand = Some(idx);
                 } else {
+                    let _ = self.wl.roundtrip();
                     self.fire_entry(idx, 0, CaseStyle::AsIs, "");
                 }
             }
@@ -1198,8 +1199,9 @@ impl Engine {
     fn fire_entry(&mut self, idx: usize, backspaces: usize, case_style: CaseStyle, tail: &str) {
         let Some(ent) = self.cat.entries.get(idx) else { return };
         let exp = self.cat.expand_ephemeral(ent, case_style);
+        let is_secret = ent.is_secret();
         let res = if tail.is_empty() {
-            self.wl.inject_expansion(backspaces, &exp.text, None, exp.cursor_back_chars)
+            self.wl.inject_expansion(backspaces, &exp.text, None, exp.cursor_back_chars, is_secret)
         } else {
             let mut combined = String::with_capacity(exp.text.len() + tail.len());
             combined.push_str(&exp.text);
@@ -1210,7 +1212,7 @@ impl Engine {
             } else {
                 0
             };
-            self.wl.inject_expansion(backspaces, &z, None, back)
+            self.wl.inject_expansion(backspaces, &z, None, back, is_secret)
         };
         if let Err(e) = res {
             eprintln!("brev: expand failed: {e}");
@@ -1617,7 +1619,7 @@ fn exec_trigger_once(trig: &str, with_nl: bool) -> Result<(), String> {
     } else {
         exp.cursor_back_chars
     };
-    wl.inject_expansion(0, &exp.text, with_nl.then_some('\n'), back)
+    wl.inject_expansion(0, &exp.text, with_nl.then_some('\n'), back, ent.is_secret())
 }
 
 fn main() {
@@ -2057,6 +2059,191 @@ mod tests {
             }
         }
         println!("PASS: Pure UiState::step invariants + secret guards + 5,000-step randomized fuzz walk");
+    }
+
+    #[test]
+    fn vkbd_safe_evdev_xkb_roundtrip_and_fuzz() {
+        use crate::wayland::{
+            EV_102ND, EV_BACKSPACE, EV_ENTER, EV_LCTRL, EV_LEFT, EV_LSHIFT, EV_TAB, EV_V, PASTE_MIN_CHARS, US_KEYS,
+            VkbdOp, XKB_MOD_CTRL, XKB_MOD_SHIFT, ascii_to_evdev, is_terminal_app_id, plan_paste_ops, plan_us_ops,
+            replay_vkbd_through_xkb, should_use_paste, write_unicode_keymap, write_us_keymap,
+        };
+
+        let is_safe_evdev = |ev: u32| -> bool {
+            matches!(ev, EV_BACKSPACE | EV_TAB | EV_ENTER | EV_LCTRL | EV_LSHIFT | EV_102ND | EV_LEFT)
+                || US_KEYS.iter().any(|&(k, _, _, _, _)| k == ev)
+        };
+
+        // 0. Routing policy invariants: secrets & non-text clipboards (e.g. PNG screenshots) NEVER use clipboard paste.
+        assert!(!should_use_paste(500, true, true, false), "secret must NEVER route to clipboard");
+        assert!(!should_use_paste(500, false, true, true), "non-text clipboard (e.g. PNG) must NOT be clobbered");
+        assert!(!should_use_paste(PASTE_MIN_CHARS - 1, false, true, false), "short snippet must type directly");
+        assert!(!should_use_paste(500, false, false, false), "missing ext_data_control must fall back to typing");
+        assert!(should_use_paste(PASTE_MIN_CHARS, false, true, false), "long non-secret with text/empty clip must paste");
+
+        // 1. All 95 printable ASCII chars (0x20..=0x7E) must map to real PC105 evdev keycodes and roundtrip 100% via real libxkbcommon.
+        let mut all_ascii = String::with_capacity(97);
+        for b in 0x20u8..=0x7Eu8 {
+            let ch = b as char;
+            assert!(ascii_to_evdev(ch).is_some(), "missing ASCII char {ch:?} in US_KEYS");
+            all_ascii.push(ch);
+        }
+        all_ascii.push('\n');
+        all_ascii.push('\t');
+
+        let mut km = [0u8; 8192];
+        let km_len = write_us_keymap(&mut km, Some('—'));
+        assert!(km_len > 200 && km_len < km.len());
+        let mut ops = Vec::new();
+        let corpus = [
+            all_ascii.as_str(),
+            "2026-12-24 10:07",
+            "2026-12-24",
+            "10:07",
+            "user.name+42@sub.example.co.uk",
+            "answer without acting for now",
+            "Push to the absolute ceiling of your mathematics and CS intuition — look for representation changes, algebraic inversions, and 0..9!@#$%^&*()_+-=[]{}|;':\",./<>?",
+            "fn()",
+        ];
+        for &sample in &corpus {
+            let extra = sample.chars().find(|&c| c == '—');
+            plan_us_ops(3, sample, extra, 2, &mut ops);
+            for &op in &ops {
+                if let VkbdOp::Key(ev, _) = op {
+                    assert!(is_safe_evdev(ev), "UNSAFE evdev keycode {ev} emitted for {sample:?}");
+                    assert!(ev < 108, "evdev {ev} enters forbidden 108..255 collision range!");
+                }
+            }
+            let (decoded, chords, bksp, lefts, final_mods) =
+                replay_vkbd_through_xkb(&km[..km_len], &ops).expect("libxkbcommon replay failed");
+            assert_eq!(decoded, sample, "US-QWERTY XKB roundtrip mismatch");
+            assert!(chords.is_empty());
+            assert_eq!(bksp, 3);
+            assert_eq!(lefts, 2);
+            assert_eq!(final_mods, 0, "dangling modifier mask after typing");
+        }
+
+        // 2. Multi-Unicode keymap (emoji + Greek + currency + em-dash) must roundtrip 100% on safe PC105 keycodes only.
+        let uni = "λμν — 😀🚀 €£¥ 0123456789 !@#$%^&*()";
+        let mut uniq = Vec::new();
+        for ch in uni.chars() {
+            if !matches!(ch, '\n' | '\r' | '\t') && !uniq.contains(&ch) {
+                uniq.push(ch);
+            }
+        }
+        let mut ukm = [0u8; 8192];
+        let ukm_len = write_unicode_keymap(&mut ukm, &uniq);
+        ops.clear();
+        for ch in uni.chars() {
+            let pos = uniq.iter().position(|&x| x == ch).unwrap();
+            let ev = US_KEYS[pos].0;
+            assert!(is_safe_evdev(ev) && ev < 108);
+            ops.push(VkbdOp::Key(ev, 1));
+            ops.push(VkbdOp::Key(ev, 0));
+        }
+        let (udec, uchords, _, _, umods) =
+            replay_vkbd_through_xkb(&ukm[..ukm_len], &ops).expect("Unicode XKB replay failed");
+        assert_eq!(udec, uni);
+        assert!(uchords.is_empty());
+        assert_eq!(umods, 0);
+
+        // 3. Paste chords: verify Ctrl+V for browsers/GUI and Ctrl+Shift+V for terminals THROUGH REAL libxkbcommon!
+        assert!(is_terminal_app_id("kitty"));
+        assert!(is_terminal_app_id("gatekeeper"));
+        assert!(is_terminal_app_id("mw"));
+        assert!(is_terminal_app_id("Alacritty"));
+        assert!(is_terminal_app_id("com.mitchellh.ghostty"));
+        assert!(!is_terminal_app_id("brave-browser"));
+        assert!(!is_terminal_app_id("brave-127.0.0.1__-Default"));
+        assert!(!is_terminal_app_id("firefox"));
+        assert!(!is_terminal_app_id("code"));
+
+        let mut km_plain = [0u8; 8192];
+        let km_plain_len = write_us_keymap(&mut km_plain, None);
+        plan_paste_ops(4, false, &mut ops);
+        assert!(ops.contains(&VkbdOp::Key(EV_V, 1)));
+        let (pdec, pchords, pbk, plf, pmod) =
+            replay_vkbd_through_xkb(&km_plain[..km_plain_len], &ops).expect("browser paste XKB replay failed");
+        assert!(pdec.is_empty());
+        assert_eq!(pchords, vec![('v' as u32, XKB_MOD_CTRL)], "browser paste must decode as exact Ctrl+v");
+        assert_eq!((pbk, plf, pmod), (4, 0, 0));
+
+        plan_paste_ops(4, true, &mut ops);
+        let (tdec, tchords, tbk, tlf, tmod) =
+            replay_vkbd_through_xkb(&km_plain[..km_plain_len], &ops).expect("terminal paste XKB replay failed");
+        assert!(tdec.is_empty());
+        assert_eq!(
+            tchords,
+            vec![('V' as u32, XKB_MOD_CTRL | XKB_MOD_SHIFT)],
+            "terminal paste must decode as exact Ctrl+Shift+V"
+        );
+        assert_eq!((tbk, tlf, tmod), (4, 0, 0));
+
+        // 4. 5,000-string randomized fuzz test: every emitted evdev code is strictly < 108 & safe, modifiers strictly balanced,
+        // and every 25th string is replayed end-to-end through real libxkbcommon for 100% character fidelity.
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let t_plan = Instant::now();
+        let mut total_chars = 0usize;
+        for round in 0..5_000usize {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let len = (rng as usize) % 240;
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let pick = ((rng >> 32) as usize) % 98;
+                let ch = match pick {
+                    0..=94 => (0x20u8 + pick as u8) as char,
+                    95 => '\n',
+                    96 => '\t',
+                    _ => '—',
+                };
+                s.push(ch);
+            }
+            total_chars += s.len();
+            let extra = s.contains('—').then_some('—');
+            plan_us_ops(round % 5, &s, extra, round % 3, &mut ops);
+            let mut shift_down = 0i32;
+            for &op in &ops {
+                match op {
+                    VkbdOp::Key(EV_LSHIFT, 1) => shift_down += 1,
+                    VkbdOp::Key(EV_LSHIFT, 0) => shift_down -= 1,
+                    VkbdOp::Key(ev, _) => {
+                        assert!(is_safe_evdev(ev) && ev < 108, "fuzz emitted forbidden evdev {ev}");
+                    }
+                    VkbdOp::Mods(_) => {}
+                }
+                assert!(shift_down == 0 || shift_down == 1, "unbalanced Shift state");
+            }
+            assert_eq!(shift_down, 0);
+            if round % 25 == 0 {
+                let (dec, _, bk, lf, fm) = replay_vkbd_through_xkb(&km[..km_len], &ops).unwrap();
+                assert_eq!(dec, s);
+                assert_eq!(bk, round % 5);
+                assert_eq!(lf, round % 3);
+                assert_eq!(fm, 0);
+            }
+        }
+        let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+
+        // 5. Injection planner + real libxkbcommon compilation latency micro-benchmark.
+        let prompt_1k = corpus[6].repeat(6);
+        let t_us = Instant::now();
+        for _ in 0..200 {
+            let n = write_us_keymap(&mut km_plain, None);
+            plan_us_ops(3, &prompt_1k, Some('—'), 0, &mut ops);
+            std::hint::black_box((n, ops.len()));
+        }
+        let plan_1k_us = (t_us.elapsed().as_secs_f64() * 1e6) / 200.0;
+        let t_xkb = Instant::now();
+        for _ in 0..50 {
+            let _ = replay_vkbd_through_xkb(&km_plain[..km_plain_len], &[]);
+        }
+        let xkb_compile_ms = (t_xkb.elapsed().as_secs_f64() * 1e3) / 50.0;
+        println!(
+            "PASS: Safe PC105 evdev US-QWERTY + Unicode + Ctrl+V/Ctrl+Shift+V libxkbcommon roundtrip + 5,000-string fuzz ({total_chars} chars in {plan_ms:.2} ms; 1KB plan={plan_1k_us:.2} µs, 1x XKB compile={xkb_compile_ms:.3} ms)"
+        );
     }
 
     #[test]
