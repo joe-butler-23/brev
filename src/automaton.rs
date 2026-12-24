@@ -39,8 +39,6 @@ impl FireAction {
     }
 }
 
-pub type CommitFire = FireAction;
-
 #[derive(Clone, Copy)]
 struct CompiledRule {
     char_off: u32,
@@ -270,7 +268,7 @@ impl RollingMatcher {
         None
     }
 
-    /// Pure zero-I/O physical `evdev` transition `(State, Event) -> Option<CommitFire>` under Total Key-Quiescence.
+    /// Pure zero-I/O physical `evdev` transition `(State, Event) -> Option<FireAction>` under Total Key-Quiescence.
     pub fn process_evdev_event(
         &mut self,
         val: i32,
@@ -278,7 +276,7 @@ impl RollingMatcher {
         any_key_held: bool,
         any_chord_mod: bool,
         now_ms: u32,
-    ) -> Option<CommitFire> {
+    ) -> Option<FireAction> {
         if any_chord_mod {
             self.reset();
             return None;

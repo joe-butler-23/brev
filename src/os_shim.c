@@ -29,9 +29,7 @@
 
 void br_harden_process(void) {
     umask(0077);
-    if (!getenv("BREV_AUDIT_PROC")) {
-        prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-    }
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     struct rlimit rl = { .rlim_cur = 0, .rlim_max = 0 };
     setrlimit(RLIMIT_CORE, &rl);
 }
@@ -73,7 +71,7 @@ int br_wayland_connect(const char *path) {
     return fd;
 }
 
-/* Synchronous request/status-byte AF_UNIX SOCK_SEQPACKET control socket (`brev toggle` / `brev exec`). */
+/* Synchronous request/status-byte AF_UNIX SOCK_SEQPACKET control socket (`brev toggle`). */
 int br_ipc_listen(const char *path) {
     struct sockaddr_un addr;
     if (make_un_addr(path, &addr) < 0) return -1;
@@ -324,7 +322,7 @@ int br_inotify_watch_dev(int ifd, const char *path) {
     return inotify_add_watch(ifd, path, IN_CREATE | IN_DELETE | IN_ATTRIB);
 }
 
-/* Drains inotify events; returns bitmask: bit 0 = relevant .yml/.yaml/rendered event, bit 1 = watch invalidated (IN_IGNORED/SELF). */
+/* Drains inotify events; returns bitmask: bit 0 = relevant .yml/ptt/rendered event, bit 1 = watch invalidated. */
 int br_inotify_drain_cfg(int ifd) {
     uint8_t buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
     int flags = 0;
@@ -340,7 +338,6 @@ int br_inotify_drain_cfg(int ifd) {
                 size_t nl = strlen(nm);
                 if (nm[0] != '.' && (
                     (nl > 4 && strcmp(nm + nl - 4, ".yml") == 0) ||
-                    (nl > 5 && strcmp(nm + nl - 5, ".yaml") == 0) ||
                     strcmp(nm, "ptt.db") == 0 ||
                     strcmp(nm, "ptt.db-wal") == 0 ||
                     strstr(nm, "rendered") != NULL ||
@@ -472,7 +469,7 @@ void br_bzero(void *ptr, size_t len) {
     if (ptr && len > 0) explicit_bzero(ptr, len);
 }
 
-/* --- Lazy dlopen FreeType 2 & Fontconfig Bridge (0 bytes loaded at daemon idle) --- */
+/* --- Lazy dlopen FreeType 2 Bridge (0 bytes loaded at daemon idle) --- */
 
 static struct {
     int ready;

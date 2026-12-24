@@ -10,7 +10,7 @@ use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
 
-use automaton::{CommitFire, RankedHit, RollingMatcher, rank_entries};
+use automaton::{FireAction, RankedHit, RollingMatcher, rank_entries};
 use catalog::{Catalog, ZeroStr, collapse_ws, parse_tags_input, parse_triggers_input};
 use sfnt::FontStack;
 use source::{PromptSource, PttPromptSource, SopsSecretSource, UpsertPrompt, load_catalog_from};
@@ -910,7 +910,7 @@ fn step_evdev_pure(
     val: i32,
     now_ms: u32,
     mutant_id: u8,
-) -> Option<CommitFire> {
+) -> Option<FireAction> {
     if PhysKbd::is_pointer_button(code) {
         if val == 1 && mutant_id != 5 {
             matcher.reset();
@@ -1330,7 +1330,7 @@ const TAG_IPC: u64 = 2;
 const TAG_SIGNAL: u64 = 3;
 const TAG_INOTIFY_CFG: u64 = 4;
 const TAG_INOTIFY_DEV: u64 = 5;
-const TAG_REPEAT_TIMER: u64 = 7;
+const TAG_REPEAT_TIMER: u64 = 6;
 
 fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
     eng.wl.pump_nonblocking()?;
@@ -1505,7 +1505,7 @@ fn run_daemon() -> Result<(), String> {
             match tag {
                 TAG_WAYLAND => {}
                 TAG_IPC => {
-                    let mut mbuf = [0u8; 1024];
+                    let mut mbuf = [0u8; 8];
                     loop {
                         let mut rlen = 0isize;
                         let cfd = unsafe { br_ipc_accept_req(ipc_fd, mbuf.as_mut_ptr(), mbuf.len(), &mut rlen) };
@@ -1634,7 +1634,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::time::Instant;
-    use crate::automaton::{FireAction, IDLE_RESET_MS};
+    use crate::automaton::IDLE_RESET_MS;
     use crate::textarea::rc_to_cursor;
 
     fn spec_step_string(triggers: &[(&str, usize)], buf: &mut Vec<char>, ch: char) -> Option<FireAction> {
@@ -1755,7 +1755,7 @@ mod tests {
         });
         assert_eq!(inf_steps, 0, "End/INFINITY cursor lookup must not measure glyphs");
 
-        // Real system font fidelity: Fontconfig + FreeType wrap + fit_tail_start + full 624x356 frame timing.
+        // Real system font fidelity: IBMPlexSans FreeType wrap + fit_tail_start + full 624x356 frame timing.
         let fl_t0 = Instant::now();
         if let Ok(mut fs) = FontStack::load_system() {
             let load_ms = fl_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2450,7 +2450,7 @@ mod tests {
 
                         for &a in &trace[..=depth as usize] {
                             now_ms += 10;
-                            let mut fired: Option<CommitFire> = None;
+                            let mut fired: Option<FireAction> = None;
                             match a {
                                 0..=5 => {
                                     let table = [(42u16, 1), (42, 0), (2, 1), (2, 0), (30, 1), (30, 0)];
