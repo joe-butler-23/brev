@@ -1871,7 +1871,6 @@ impl WaylandEngine {
         &mut self,
         backspaces: usize,
         text: &str,
-        replay_delim: Option<char>,
         cursor_back_chars: usize,
         is_secret: bool,
     ) -> Result<(), String> {
@@ -1882,33 +1881,17 @@ impl WaylandEngine {
         if self.c.vkbd_id == 0 {
             return Err("Compositor did not bind zwp_virtual_keyboard_v1".into());
         }
-        let mut owned = String::new();
-        let full: &str = if let Some(d) = replay_delim {
-            owned.reserve(text.len() + d.len_utf8());
-            owned.push_str(text);
-            owned.push(d);
-            &owned
-        } else {
-            text
-        };
-        let char_count = full.chars().count();
-        let all_in_keymap = self.c.xkb.inv().can_type_all(full);
+        let char_count = text.chars().count();
+        let all_in_keymap = self.c.xkb.inv().can_type_all(text);
         let has_dc = self.c.dc_mgr_id != 0 && self.c.dc_dev_id != 0;
         let has_nontext_clip = self.c.own_clipboard.is_none() && self.c.sel_offer.0 != 0 && self.c.sel_offer.1 == 0;
-        let res = if should_use_paste(char_count, all_in_keymap, is_secret, has_dc, has_nontext_clip) {
-            self.inject_paste(backspaces, full, cursor_back_chars)
+        if should_use_paste(char_count, all_in_keymap, is_secret, has_dc, has_nontext_clip) {
+            self.inject_paste(backspaces, text, cursor_back_chars)
         } else {
-            let mut ops = Vec::with_capacity(backspaces * 2 + full.len() * 3 + cursor_back_chars * 2);
-            plan_type_ops(self.c.xkb.inv(), backspaces, full, cursor_back_chars, &mut ops);
+            let mut ops = Vec::with_capacity(backspaces * 2 + text.len() * 3 + cursor_back_chars * 2);
+            plan_type_ops(self.c.xkb.inv(), backspaces, text, cursor_back_chars, &mut ops);
             self.send_vkbd_ops(&ops)
-        };
-        if !owned.is_empty() {
-            unsafe {
-                let v = owned.as_mut_vec();
-                br_bzero(v.as_mut_ptr(), v.capacity());
-            }
         }
-        res
     }
 }
 

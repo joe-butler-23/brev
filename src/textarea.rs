@@ -18,14 +18,7 @@ pub enum EditEffect {
 }
 
 /// Lossless $O(N)$ soft-wrap of `text` into visual lines whose incremental width fits within `max_w` (at least 1 char/line).
-/// Taking incremental `step_w(prev, ch)` makes quadratic prefix re-measurement structurally impossible.
-///
-/// Invariants:
-/// - Every returned `Range<usize>` lies on UTF-8 char boundaries and contains no `'\n'`.
-/// - Adjacent visual lines within a paragraph satisfy `lines[r].end == lines[r + 1].start`.
-/// - Adjacent visual lines across a `'\n'` satisfy `lines[r].end + 1 == lines[r + 1].start`.
-/// - `cursor_to_rc` and `rc_to_cursor` form an exact bijection over all char boundaries `0..=text.len()`.
-pub fn wrap_lines(text: &str, max_w: f32, mut step_w: impl FnMut(Option<char>, char) -> f32) -> Vec<Range<usize>> {
+pub fn wrap_lines(text: &str, max_w: f32, mut step_w: impl FnMut(char) -> f32) -> Vec<Range<usize>> {
     let max_w = max_w.max(1.0);
     let mut lines = Vec::new();
     let mut para_start = 0usize;
@@ -46,12 +39,10 @@ pub fn wrap_lines(text: &str, max_w: f32, mut step_w: impl FnMut(Option<char>, c
                 let mut last_break: Option<usize> = None;
                 let mut overflowed = false;
                 let mut w = 0.0f32;
-                let mut prev: Option<char> = None;
 
                 for (rel, ch) in text[line_start..para_end].char_indices() {
                     let next_pos = line_start + rel + ch.len_utf8();
-                    w += step_w(prev, ch);
-                    prev = Some(ch);
+                    w += step_w(ch);
                     if w > max_w && fit_end > line_start {
                         overflowed = true;
                         break;
@@ -143,7 +134,7 @@ pub fn rx_to_cursor(
     lines: &[Range<usize>],
     row: usize,
     target_x: f32,
-    mut step_w: impl FnMut(Option<char>, char) -> f32,
+    mut step_w: impl FnMut(char) -> f32,
 ) -> usize {
     if lines.is_empty() {
         return 0;
@@ -163,7 +154,6 @@ pub fn rx_to_cursor(
     let mut best_off = lr.start;
     let mut best_dist = target_x.abs();
     let mut x = 0.0f32;
-    let mut prev: Option<char> = None;
 
     for (rel, ch) in slice.char_indices() {
         let off = lr.start + rel;
@@ -173,8 +163,7 @@ pub fn rx_to_cursor(
             best_dist = d;
             best_off = off;
         }
-        x += step_w(prev, ch);
-        prev = Some(ch);
+        x += step_w(ch);
         if !is_soft_wrap || next_off < lr.end {
             let nd = (x - target_x).abs();
             if nd < best_dist {
@@ -186,14 +175,8 @@ pub fn rx_to_cursor(
     best_off
 }
 
-fn measure_str(s: &str, step_w: &mut impl FnMut(Option<char>, char) -> f32) -> f32 {
-    let mut w = 0.0f32;
-    let mut prev = None;
-    for ch in s.chars() {
-        w += step_w(prev, ch);
-        prev = Some(ch);
-    }
-    w
+fn measure_str(s: &str, step_w: &mut impl FnMut(char) -> f32) -> f32 {
+    s.chars().map(step_w).sum()
 }
 
 #[derive(Default, Clone)]
@@ -282,7 +265,7 @@ impl TextArea {
         &mut self,
         max_w: f32,
         vis_rows: usize,
-        step_w: impl FnMut(Option<char>, char) -> f32,
+        step_w: impl FnMut(char) -> f32,
     ) {
         let lines = wrap_lines(&self.text, max_w, step_w);
         let (row, _) = cursor_to_rc(&self.text, &lines, self.cursor);
@@ -307,7 +290,7 @@ impl TextArea {
             }
             return EditEffect::Unchanged;
         }
-        self.handle_key(kp, f32::INFINITY, 1, clip, |_, _| 1.0)
+        self.handle_key(kp, f32::INFINITY, 1, clip, |_| 1.0)
     }
 
     pub fn handle_key(
@@ -316,7 +299,7 @@ impl TextArea {
         max_w: f32,
         vis_rows: usize,
         clip: &mut impl Clipboard,
-        mut step_w: impl FnMut(Option<char>, char) -> f32,
+        mut step_w: impl FnMut(char) -> f32,
     ) -> EditEffect {
         let sym = kp.sym;
         let shift = kp.shift();

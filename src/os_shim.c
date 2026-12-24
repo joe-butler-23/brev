@@ -25,7 +25,7 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
-#include FT_TRUETYPE_TABLES_H
+#include FT_ADVANCES_H
 
 void br_harden_process(void) {
     umask(0077);
@@ -481,7 +481,7 @@ void br_bzero(void *ptr, size_t len) {
     if (ptr && len > 0) explicit_bzero(ptr, len);
 }
 
-/* --- Lazy dlopen FreeType 2 Bridge (resolved via ELF DT_RUNPATH, 0 bytes loaded at daemon idle) --- */
+/* --- Lazy dlopen FreeType 2 & Fontconfig Bridge (0 bytes loaded at daemon idle) --- */
 
 static struct {
     int ready;
@@ -493,8 +493,7 @@ static struct {
     void     (*Set_Transform)(FT_Face, FT_Matrix *, FT_Vector *);
     FT_UInt  (*Get_Char_Index)(FT_Face, FT_ULong);
     FT_Error (*Load_Glyph)(FT_Face, FT_UInt, FT_Int32);
-    FT_Error (*Get_Kerning)(FT_Face, FT_UInt, FT_UInt, FT_UInt, FT_Vector *);
-    FT_Error (*Load_Sfnt_Table)(FT_Face, FT_ULong, FT_Long, FT_Byte *, FT_ULong *);
+    FT_Error (*Get_Advance)(FT_Face, FT_UInt, FT_Int32, FT_Fixed *);
 } g_ft;
 
 static int ensure_ft(void) {
@@ -504,18 +503,17 @@ static int ensure_ft(void) {
         g_ft.ready = -1;
         return 0;
     }
-    *(void **)&g_ft.Init_FreeType   = dlsym(h, "FT_Init_FreeType");
-    *(void **)&g_ft.New_Face        = dlsym(h, "FT_New_Face");
-    *(void **)&g_ft.Done_Face       = dlsym(h, "FT_Done_Face");
-    *(void **)&g_ft.Request_Size    = dlsym(h, "FT_Request_Size");
-    *(void **)&g_ft.Set_Transform   = dlsym(h, "FT_Set_Transform");
-    *(void **)&g_ft.Get_Char_Index  = dlsym(h, "FT_Get_Char_Index");
-    *(void **)&g_ft.Load_Glyph      = dlsym(h, "FT_Load_Glyph");
-    *(void **)&g_ft.Get_Kerning     = dlsym(h, "FT_Get_Kerning");
-    *(void **)&g_ft.Load_Sfnt_Table = dlsym(h, "FT_Load_Sfnt_Table");
+    *(void **)&g_ft.Init_FreeType  = dlsym(h, "FT_Init_FreeType");
+    *(void **)&g_ft.New_Face       = dlsym(h, "FT_New_Face");
+    *(void **)&g_ft.Done_Face      = dlsym(h, "FT_Done_Face");
+    *(void **)&g_ft.Request_Size   = dlsym(h, "FT_Request_Size");
+    *(void **)&g_ft.Set_Transform  = dlsym(h, "FT_Set_Transform");
+    *(void **)&g_ft.Get_Char_Index = dlsym(h, "FT_Get_Char_Index");
+    *(void **)&g_ft.Load_Glyph     = dlsym(h, "FT_Load_Glyph");
+    *(void **)&g_ft.Get_Advance    = dlsym(h, "FT_Get_Advance");
     if (!g_ft.Init_FreeType || !g_ft.New_Face || !g_ft.Done_Face || !g_ft.Request_Size ||
         !g_ft.Set_Transform || !g_ft.Get_Char_Index || !g_ft.Load_Glyph ||
-        !g_ft.Get_Kerning || !g_ft.Load_Sfnt_Table || g_ft.Init_FreeType(&g_ft.lib) != 0) {
+        !g_ft.Get_Advance || g_ft.Init_FreeType(&g_ft.lib) != 0) {
         g_ft.ready = -1;
         return 0;
     }
@@ -523,26 +521,13 @@ static int ensure_ft(void) {
     return 1;
 }
 
-void *br_ft_open_face(const char *path, int32_t *upm_out, int32_t *asc_out, int32_t *has_kern_out) {
-    *has_kern_out = 0;
+void *br_ft_open_face(const char *path, int32_t *upm_out, int32_t *asc_out) {
     if (!ensure_ft()) return NULL;
     FT_Face face = NULL;
     if (g_ft.New_Face(g_ft.lib, path, 0, &face) != 0 || !face) return NULL;
     *upm_out = face->units_per_EM > 0 ? (int32_t)face->units_per_EM : 1000;
     *asc_out = (int32_t)face->ascender;
-    *has_kern_out = FT_HAS_KERNING(face) ? 1 : 0;
     return (void *)face;
-}
-
-size_t br_ft_sfnt_table(void *f, uint32_t tag, uint8_t *out, size_t cap) {
-    if (!f) return 0;
-    FT_ULong len = 0;
-    if (g_ft.Load_Sfnt_Table((FT_Face)f, (FT_ULong)tag, 0, NULL, &len) != 0 || len == 0 || len > (4u << 20)) {
-        return 0;
-    }
-    if (!out) return (size_t)len;
-    if (cap < (size_t)len) return 0;
-    return g_ft.Load_Sfnt_Table((FT_Face)f, (FT_ULong)tag, 0, out, &len) == 0 ? (size_t)len : 0;
 }
 
 void br_ft_close_face(void *f) {
@@ -551,6 +536,67 @@ void br_ft_close_face(void *f) {
 
 uint32_t br_ft_glyph_id(void *f, uint32_t cp) {
     return f ? (uint32_t)g_ft.Get_Char_Index((FT_Face)f, (FT_ULong)cp) : 0;
+}
+
+uint32_t br_ft_glyph_advance_u(void *f, uint32_t gid) {
+    if (!f) return 0;
+    FT_Fixed adv = 0;
+    if (g_ft.Get_Advance((FT_Face)f, (FT_UInt)gid, FT_LOAD_NO_SCALE, &adv) != 0 || adv < 0) return 0;
+    return (uint32_t)adv;
+}
+
+size_t br_fc_match_font(const char *pattern_str, char *out, size_t cap) {
+    if (!pattern_str || !out || cap == 0) return 0;
+    static struct {
+        int ready;
+        void *(*InitLoadConfigAndFonts)(void);
+        void  (*ConfigDestroy)(void *);
+        void *(*NameParse)(const unsigned char *);
+        int   (*ConfigSubstitute)(void *, void *, int);
+        void  (*DefaultSubstitute)(void *);
+        void *(*FontMatch)(void *, void *, int *);
+        int   (*PatternGetString)(const void *, const char *, int, unsigned char **);
+        void  (*PatternDestroy)(void *);
+    } fc;
+    if (!fc.ready) {
+        void *h = dlopen("libfontconfig.so.1", RTLD_LOCAL | RTLD_NOW);
+        if (h) {
+            *(void **)&fc.InitLoadConfigAndFonts = dlsym(h, "FcInitLoadConfigAndFonts");
+            *(void **)&fc.ConfigDestroy          = dlsym(h, "FcConfigDestroy");
+            *(void **)&fc.NameParse              = dlsym(h, "FcNameParse");
+            *(void **)&fc.ConfigSubstitute       = dlsym(h, "FcConfigSubstitute");
+            *(void **)&fc.DefaultSubstitute      = dlsym(h, "FcDefaultSubstitute");
+            *(void **)&fc.FontMatch              = dlsym(h, "FcFontMatch");
+            *(void **)&fc.PatternGetString       = dlsym(h, "FcPatternGetString");
+            *(void **)&fc.PatternDestroy         = dlsym(h, "FcPatternDestroy");
+        }
+        fc.ready = (fc.InitLoadConfigAndFonts && fc.ConfigDestroy && fc.NameParse &&
+                    fc.ConfigSubstitute && fc.DefaultSubstitute && fc.FontMatch &&
+                    fc.PatternGetString && fc.PatternDestroy) ? 1 : -1;
+    }
+    if (fc.ready < 0) return 0;
+    void *cfg = fc.InitLoadConfigAndFonts();
+    if (!cfg) return 0;
+    void *pat = fc.NameParse((const unsigned char *)pattern_str);
+    size_t n = 0;
+    if (pat) {
+        fc.ConfigSubstitute(cfg, pat, 0);
+        fc.DefaultSubstitute(pat);
+        int res = 0;
+        void *matched = fc.FontMatch(cfg, pat, &res);
+        if (matched) {
+            unsigned char *file = NULL;
+            if (fc.PatternGetString(matched, "file", 0, &file) == 0 && file) {
+                n = strlen((const char *)file);
+                if (n < cap) memcpy(out, file, n + 1);
+                else n = 0;
+            }
+            fc.PatternDestroy(matched);
+        }
+        fc.PatternDestroy(pat);
+    }
+    fc.ConfigDestroy(cfg);
+    return n;
 }
 
 static void set_ft_px(FT_Face face, uint32_t size_26_6) {
@@ -562,13 +608,6 @@ static void set_ft_px(FT_Face face, uint32_t size_26_6) {
     req.horiResolution = 0;
     req.vertResolution = 0;
     g_ft.Request_Size(face, &req);
-}
-
-int32_t br_ft_legacy_kern_u(void *f, uint32_t left_gid, uint32_t right_gid) {
-    if (!f) return 0;
-    FT_Vector kv = {0, 0};
-    if (g_ft.Get_Kerning((FT_Face)f, (FT_UInt)left_gid, (FT_UInt)right_gid, FT_KERNING_UNSCALED, &kv) != 0) return 0;
-    return (int32_t)kv.x;
 }
 
 const uint8_t *br_ft_render_direct(

@@ -64,6 +64,11 @@ fn main() {
         .or_else(|| pkg_config("--libs-only-L", "xkbcommon", "-L"))
         .or_else(|| (!nix_strict).then(|| booted_system_lib("libxkbcommon.so.0").map(|(d, _)| d)).flatten());
 
+    let fc_lib = env::var_os("BREV_FC_LIBDIR")
+        .map(PathBuf::from)
+        .or_else(|| pkg_config("--libs-only-L", "fontconfig", "-L"))
+        .or_else(|| (!nix_strict).then(|| booted_system_lib("libfontconfig.so.1").map(|(d, _)| d)).flatten());
+
     let (ft_lib, ft_pkg) = env::var_os("BREV_FT_LIBDIR")
         .map(|d| (Some(PathBuf::from(d)), None))
         .or_else(|| pkg_config("--libs-only-L", "freetype2", "-L").map(|d| (Some(d), None)))
@@ -123,6 +128,9 @@ fn main() {
         rpaths.push(d.display().to_string());
     }
     if let Some(d) = ft_lib {
+        rpaths.push(d.display().to_string());
+    }
+    if let Some(d) = fc_lib {
         rpaths.push(d.display().to_string());
     }
     if !rpaths.is_empty() {

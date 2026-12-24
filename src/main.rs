@@ -9,10 +9,9 @@ use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
 
 use automaton::{CommitFire, RankedHit, RollingMatcher, rank_entries};
-use catalog::{CaseStyle, Catalog, ZeroStr, collapse_ws, json_escape, parse_tags_input, parse_triggers_input};
+use catalog::{CaseStyle, Catalog, ZeroStr, collapse_ws, parse_tags_input, parse_triggers_input};
 use sfnt::FontStack;
 use source::{PromptSource, SopsSecretSource, UpsertPrompt, load_catalog_from, select_prompt_source};
 use textarea::{Clipboard, EditEffect, TextArea, cursor_to_rc, wrap_lines};
@@ -245,14 +244,10 @@ impl<'a> Canvas<'a> {
         let mut pen_x = x * self.scale;
         let limit_x = (x + max_w) * self.scale;
         let ell_adv = fonts.get_cached('…', pxs, 0).0.adv;
-        let mut prev: Option<char> = None;
 
         for (char_i, (byte_i, ch)) in text.char_indices().enumerate() {
             if ch == '\n' || ch == '\r' {
                 continue;
-            }
-            if let Some(pch) = prev {
-                pen_x += fonts.pair_kern_px(pch, ch, pxs);
             }
             let xi = pen_x.floor() as i32;
             let sub_bin = ((pen_x - xi as f32) * 4.0) as u8;
@@ -267,7 +262,6 @@ impl<'a> Canvas<'a> {
             let col = if char_i < 64 && ((hi_mask >> char_i) & 1) != 0 { hi_rgb } else { rgb };
             self.blit_mask(xi + sl.xmin, base_y + sl.ymin, sl.w as usize, sl.h as usize, alpha, col);
             pen_x += sl.adv;
-            prev = Some(ch);
         }
         pen_x / self.scale - x
     }
@@ -346,7 +340,7 @@ impl<'a> Canvas<'a> {
         edit: Option<&TextArea>,
     ) {
         let wrap_w = w - 6.0;
-        let lines = wrap_lines(text, wrap_w, |prev, ch| fonts.char_step_px(BODY_FONT_PX, prev, ch));
+        let lines = wrap_lines(text, wrap_w, |ch| fonts.char_step_px(BODY_FONT_PX, ch));
         let sel = edit.and_then(TextArea::selection);
         let cur_r = edit.map(|ta| cursor_to_rc(text, &lines, ta.cursor).0);
 
@@ -667,7 +661,7 @@ impl UiState {
         kp: KeyPress,
         cat: &Catalog,
         clip: &mut impl Clipboard,
-        step_w: impl FnMut(Option<char>, char) -> f32,
+        step_w: impl FnMut(char) -> f32,
     ) -> UiEffect {
         let had_notice = !self.notice.is_empty();
         self.notice.clear();
@@ -817,8 +811,6 @@ struct Engine {
 
     ui: UiState,
     pending_popup_expand: Option<usize>,
-    open_t0: Option<Instant>,
-    bench_mode: bool,
     should_quit: bool,
     dirty_frame: bool,
     repeat_fd: i32,
@@ -923,7 +915,6 @@ impl Engine {
         if !self.ensure_fonts() {
             return Err("unable to open Super+E overlay: no readable system fonts".into());
         }
-        self.open_t0 = Some(Instant::now());
         self.ui.reset(&self.cat);
         self.pending_popup_expand = None;
         self.matcher.reset();
@@ -1130,18 +1121,12 @@ impl Engine {
         }
 
         let _ = self.wl.present_canvas();
-        if let Some(t0) = self.open_t0.take()
-            && self.bench_mode
-        {
-            eprintln!("FIRST_FRAME_MS={:.3}", t0.elapsed().as_secs_f64() * 1000.0);
-            println!("READY");
-        }
     }
 
     fn handle_overlay_key(&mut self, kp: KeyPress) {
         let fonts = self.fonts.as_deref();
-        let eff = self.ui.step(kp, &self.cat, &mut self.wl, |prev, ch| {
-            fonts.map_or(8.0, |fs| fs.char_step_px(BODY_FONT_PX, prev, ch))
+        let eff = self.ui.step(kp, &self.cat, &mut self.wl, |ch| {
+            fonts.map_or(8.0, |fs| fs.char_step_px(BODY_FONT_PX, ch))
         });
         match eff {
             UiEffect::None => {}
@@ -1201,7 +1186,7 @@ impl Engine {
         let exp = self.cat.expand_ephemeral(ent, case_style);
         let is_secret = ent.is_secret();
         let res = if tail.is_empty() {
-            self.wl.inject_expansion(backspaces, &exp.text, None, exp.cursor_back_chars, is_secret)
+            self.wl.inject_expansion(backspaces, &exp.text, exp.cursor_back_chars, is_secret)
         } else {
             let mut combined = String::with_capacity(exp.text.len() + tail.len());
             combined.push_str(&exp.text);
@@ -1212,7 +1197,7 @@ impl Engine {
             } else {
                 0
             };
-            self.wl.inject_expansion(backspaces, &z, None, back, is_secret)
+            self.wl.inject_expansion(backspaces, &z, back, is_secret)
         };
         if let Err(e) = res {
             eprintln!("brev: expand failed: {e}");
@@ -1337,9 +1322,6 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
 }
 
 fn run_reactor(daemon_mode: bool) -> Result<(), String> {
-    let boot_t0 = Instant::now();
-    let bench_mode = std::env::var_os("BREV_BENCH").is_some();
-
     let mut lock_fd = -1;
     if daemon_mode {
         let lock_path = format!("{}/brev.lock", secure_runtime_dir()?);
@@ -1414,8 +1396,6 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
         kbds,
         ui: UiState::new(),
         pending_popup_expand: None,
-        open_t0: None,
-        bench_mode,
         should_quit: false,
         dirty_frame: false,
         repeat_fd,
@@ -1425,10 +1405,6 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
 
     if !daemon_mode {
         eng.open_popup()?;
-        eng.open_t0 = Some(boot_t0);
-    } else if bench_mode {
-        eprintln!("DAEMON_READY_MS={:.3}", boot_t0.elapsed().as_secs_f64() * 1000.0);
-        println!("DAEMON_READY");
     }
 
     let mut tags = [0u64; 32];
@@ -1474,19 +1450,6 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
                             } else if eng.open_popup().is_ok() {
                                 status = 0;
                             }
-                        } else if let Some((rest, tail)) = msg
-                            .strip_prefix(b"EN:")
-                            .map(|s| (s, "\n"))
-                            .or_else(|| msg.strip_prefix(b"E:").map(|s| (s, "")))
-                            && let Ok(trig) = std::str::from_utf8(rest)
-                            && let Some(idx) = eng
-                                .cat
-                                .entries
-                                .iter()
-                                .position(|e| eng.cat.entry_trigs(e).iter().any(|&sp| eng.cat.str(sp) == trig))
-                        {
-                            eng.fire_entry(idx, 0, CaseStyle::AsIs, tail);
-                            status = 0;
                         }
                         unsafe { br_ipc_reply_close(cfd, status) };
                     }
@@ -1565,92 +1528,12 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn dump_json() {
-    let (source, secrets) = select_prompt_source();
-    let cat = load_catalog_from(source.as_ref(), &secrets);
-    for err in &cat.errors {
-        eprintln!("brev: {err}");
-    }
-    let mut out = String::from("[");
-    for (i, e) in cat.entries.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"triggers\":[");
-        for (ti, &sp) in cat.entry_trigs(e).iter().enumerate() {
-            if ti > 0 {
-                out.push(',');
-            }
-            json_escape(cat.str(sp), &mut out);
-        }
-        out.push_str("],\"tags\":[");
-        for (ti, &sp) in cat.entry_tags(e).iter().enumerate() {
-            if ti > 0 {
-                out.push(',');
-            }
-            json_escape(cat.str(sp), &mut out);
-        }
-        out.push_str("],\"replace\":");
-        if e.is_secret() {
-            json_escape("[REDACTED]", &mut out);
-        } else {
-            json_escape(cat.str(e.body), &mut out);
-        }
-        out.push_str(",\"label\":");
-        json_escape(cat.str(e.summary), &mut out);
-        out.push('}');
-    }
-    out.push_str("]\n");
-    print!("{out}");
-}
-
-fn exec_trigger_once(trig: &str, with_nl: bool) -> Result<(), String> {
-    let (source, secrets) = select_prompt_source();
-    let cat = load_catalog_from(source.as_ref(), &secrets);
-    let ent = cat
-        .entries
-        .iter()
-        .find(|e| cat.entry_trigs(e).iter().any(|&sp| cat.str(sp) == trig))
-        .ok_or_else(|| format!("trigger '{trig}' not found"))?;
-    let mut wl = WaylandEngine::connect()?;
-    let exp = cat.expand_ephemeral(ent, CaseStyle::AsIs);
-    let back = if with_nl && exp.cursor_back_chars > 0 {
-        exp.cursor_back_chars + 1
-    } else {
-        exp.cursor_back_chars
-    };
-    wl.inject_expansion(0, &exp.text, with_nl.then_some('\n'), back, ent.is_secret())
-}
-
 fn main() {
     unsafe { br_harden_process() };
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "toggle".into());
     let res = match cmd.as_str() {
         "daemon" => run_reactor(true),
         "popup" => run_reactor(false),
-        "exec" => {
-            let trig = std::env::args().nth(2).unwrap_or_default();
-            if trig.is_empty() {
-                Err("usage: brev exec <trigger> [--newline]".into())
-            } else {
-                let with_nl = std::env::args().nth(3).as_deref() == Some("--newline");
-                let pkt = if with_nl { format!("EN:{trig}") } else { format!("E:{trig}") };
-                let ipc_rc = ipc_sock_path()
-                    .ok()
-                    .and_then(|sp| CString::new(sp).ok())
-                    .map_or(-1, |cs| unsafe { br_ipc_request(cs.as_ptr(), pkt.as_ptr(), pkt.len()) });
-                match ipc_rc {
-                    0 => Ok(()),
-                    -1 => exec_trigger_once(&trig, with_nl),
-                    2 => Err("session is locked; refusing expansion".into()),
-                    _ => Err(format!("trigger '{trig}' not found")),
-                }
-            }
-        }
-        "dump-json" => {
-            dump_json();
-            Ok(())
-        }
         "toggle" => {
             let ipc_rc = ipc_sock_path()
                 .ok()
@@ -1662,7 +1545,7 @@ fn main() {
                 _ => Err("unable to toggle brev popup (session locked or font error)".into()),
             }
         }
-        other => Err(format!("unknown command '{other}' (expected: daemon | toggle | popup | exec | dump-json)")),
+        other => Err(format!("unknown command '{other}' (expected: daemon | toggle | popup)")),
     };
     if let Err(e) = res {
         eprintln!("brev: {e}");
@@ -1675,8 +1558,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     use crate::automaton::{FireAction, IDLE_RESET_MS, TriggerSpec, is_word_sep};
-    use crate::sfnt::FontFace;
     use crate::source::YamlPromptSource;
     use crate::textarea::rc_to_cursor;
 
@@ -1797,7 +1680,7 @@ mod tests {
         ];
         for text in samples {
             for cols in [1usize, 2, 4, 7, 13, 40] {
-                let lines = wrap_lines(text, cols as f32, |_, _| 1.0);
+                let lines = wrap_lines(text, cols as f32, |_| 1.0);
                 assert!(!lines.is_empty());
                 for (i, lr) in lines.iter().enumerate() {
                     assert!(text.is_char_boundary(lr.start) && text.is_char_boundary(lr.end));
@@ -1822,7 +1705,7 @@ mod tests {
         // Complexity invariant: wrap_lines and rx_to_cursor must stay strictly O(N), never O(L^2).
         let long = "The quick brown fox jumps over the lazy dog and evaluates proportional kerning. ".repeat(14);
         let mut wrap_steps = 0usize;
-        let lines = wrap_lines(&long, 456.0, |_, _| {
+        let lines = wrap_lines(&long, 456.0, |_| {
             wrap_steps += 1;
             7.2
         });
@@ -1833,24 +1716,24 @@ mod tests {
             long.chars().count()
         );
         let mut rx_steps = 0usize;
-        let _ = textarea::rx_to_cursor(&long, &lines, 0, 200.0, |_, _| {
+        let _ = textarea::rx_to_cursor(&long, &lines, 0, 200.0, |_| {
             rx_steps += 1;
             7.2
         });
         assert!(rx_steps <= long[lines[0].clone()].chars().count());
         let mut inf_steps = 0usize;
-        let _ = textarea::rx_to_cursor(&long, &lines, 0, f32::INFINITY, |_, _| {
+        let _ = textarea::rx_to_cursor(&long, &lines, 0, f32::INFINITY, |_| {
             inf_steps += 1;
             7.2
         });
         assert_eq!(inf_steps, 0, "End/INFINITY cursor lookup must not measure glyphs");
 
-        // Real system font fidelity: demand-driven load + hmtx/GPOS wrap + fit_tail_start + full 624x356 frame timing.
+        // Real system font fidelity: Fontconfig + FreeType wrap + fit_tail_start + full 624x356 frame timing.
         let fl_t0 = Instant::now();
         if let Ok(mut fs) = FontStack::load_system() {
             let load_ms = fl_t0.elapsed().as_secs_f64() * 1000.0;
             let t0 = Instant::now();
-            let flines = wrap_lines(&long, 456.0, |p, c| fs.char_step_px(14.0, p, c));
+            let flines = wrap_lines(&long, 456.0, |c| fs.char_step_px(14.0, c));
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             assert!(flines.len() > 10);
             assert!(elapsed_ms < 5.0, "real font wrap_lines took {elapsed_ms:.3} ms (expected < 5 ms)");
@@ -1948,51 +1831,51 @@ mod tests {
 
         // 1. Secret safety: Ctrl+Y refuses clipboard copy; Tab refuses edit; Alt+D refuses delete; Alt+R toggles reveal.
         for ch in [":", "s", "e", "c"] {
-            let _ = ui.step(key(ch.as_bytes()[0] as u32, 0, ch), &cat, &mut clip, |_, _| 7.5);
+            let _ = ui.step(key(ch.as_bytes()[0] as u32, 0, ch), &cat, &mut clip, |_| 7.5);
         }
         assert_eq!(ui.hits.len(), 1);
         assert!(cat.entries[ui.hits[0].idx].is_secret());
-        assert!(matches!(ui.step(key(b'y' as u32, 1, ""), &cat, &mut clip, |_, _| 7.5), UiEffect::Redraw));
+        assert!(matches!(ui.step(key(b'y' as u32, 1, ""), &cat, &mut clip, |_| 7.5), UiEffect::Redraw));
         assert!(ui.notice_is_err && ui.notice.contains("Refused"));
-        assert!(matches!(ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_, _| 7.5), UiEffect::Redraw));
+        assert!(matches!(ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_| 7.5), UiEffect::Redraw));
         assert!(matches!(ui.mode, OverlayMode::Browse { .. }), "secret must NEVER enter Edit mode");
-        assert!(matches!(ui.step(key(b'd' as u32, 2, ""), &cat, &mut clip, |_, _| 7.5), UiEffect::Redraw));
-        let _ = ui.step(key(b'r' as u32, 2, ""), &cat, &mut clip, |_, _| 7.5);
+        assert!(matches!(ui.step(key(b'd' as u32, 2, ""), &cat, &mut clip, |_| 7.5), UiEffect::Redraw));
+        let _ = ui.step(key(b'r' as u32, 2, ""), &cat, &mut clip, |_| 7.5);
         assert!(matches!(ui.mode, OverlayMode::Browse { reveal_secret: true }));
 
         // 2. Editable entry: Tab enters Edit(Body), cycles Body->Triggers->Tags->Body, survives refilter, Esc reverts cleanly.
         ui.reset(&cat);
         assert!(cat.entries[ui.hits[0].idx].is_editable());
-        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_| 7.5);
         assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Body, .. }));
-        let _ = ui.step(key(b'!' as u32, 0, "!"), &cat, &mut clip, |_, _| 7.5);
+        let _ = ui.step(key(b'!' as u32, 0, "!"), &cat, &mut clip, |_| 7.5);
         ui.refilter(&cat); // Background catalog reload mid-edit must preserve in-progress draft verbatim!
         assert!(
             matches!(&ui.mode, OverlayMode::Edit { draft, .. } if draft.body.text.ends_with('!')),
             "background reload clobbered active EditDraft"
         );
-        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_| 7.5);
         assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Triggers, .. }));
-        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_| 7.5);
         assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Tags, .. }));
-        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_| 7.5);
         assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Body, .. }));
-        let _ = ui.step(key(XKB_KEY_ESCAPE, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        let _ = ui.step(key(XKB_KEY_ESCAPE, 0, ""), &cat, &mut clip, |_| 7.5);
         assert!(matches!(ui.mode, OverlayMode::Browse { .. }));
 
         // 3. New prompt from empty search + save failure keeps Edit open + save success returns to Browse.
         ui.reset(&cat);
         for ch in [":", "z", "z", " ", "#", "n", "e", "w"] {
-            let _ = ui.step(key(ch.as_bytes()[0] as u32, 0, ch), &cat, &mut clip, |_, _| 7.5);
+            let _ = ui.step(key(ch.as_bytes()[0] as u32, 0, ch), &cat, &mut clip, |_| 7.5);
         }
         assert!(ui.hits.is_empty());
-        let _ = ui.step(key(XKB_KEY_RETURN, 0, ""), &cat, &mut clip, |_, _| 7.5);
+        let _ = ui.step(key(XKB_KEY_RETURN, 0, ""), &cat, &mut clip, |_| 7.5);
         assert!(matches!(&ui.mode, OverlayMode::Edit { field: EditField::Body, draft } if draft.creating_new && draft.triggers.text == ":zz" && draft.tags.text == "#new"));
         // Empty body refuses save
-        assert!(matches!(ui.step(key(b's' as u32, 1, ""), &cat, &mut clip, |_, _| 7.5), UiEffect::Redraw));
+        assert!(matches!(ui.step(key(b's' as u32, 1, ""), &cat, &mut clip, |_| 7.5), UiEffect::Redraw));
         assert!(ui.notice_is_err);
-        let _ = ui.step(key(b'x' as u32, 0, "x"), &cat, &mut clip, |_, _| 7.5);
-        let eff = ui.step(key(b's' as u32, 1, ""), &cat, &mut clip, |_, _| 7.5);
+        let _ = ui.step(key(b'x' as u32, 0, "x"), &cat, &mut clip, |_| 7.5);
+        let eff = ui.step(key(b's' as u32, 1, ""), &cat, &mut clip, |_| 7.5);
         let UiEffect::Save(req) = eff else { panic!("expected UiEffect::Save") };
         assert_eq!(req.triggers, vec![":zz", ":Zz"]);
         assert_eq!(req.tags, vec!["new"]);
@@ -2029,7 +1912,7 @@ mod tests {
             rng ^= rng << 25;
             rng ^= rng >> 27;
             let kp = keys[(rng as usize) % keys.len()];
-            match ui.step(kp, &cat, &mut clip, |_, _| 7.5) {
+            match ui.step(kp, &cat, &mut clip, |_| 7.5) {
                 UiEffect::Close(PostCloseAction::Copy(idx)) => {
                     assert!(!cat.entries[idx].is_secret(), "INVARIANT BROKEN: secret copied to clipboard");
                 }
@@ -2721,29 +2604,6 @@ mod tests {
         let _ = fs::remove_dir_all(&td);
         println!("PASS: YAML 1.2 + RFC 8259 surrogates + W4A..W4E + $|$ cursor + >64-char M1 search + loud error refusals");
 
-        let mut gbuf = [0u8; 256];
-        let mut fake_gids = [0u16; 128];
-        for (i, slot) in fake_gids.iter_mut().enumerate() {
-            *slot = i as u16;
-        }
-        for round in 0..5_000u64 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407 ^ round);
-            for chunk in gbuf.as_chunks_mut::<8>().0 {
-                rng ^= rng >> 12;
-                rng ^= rng << 25;
-                rng ^= rng >> 27;
-                chunk.copy_from_slice(&rng.to_le_bytes());
-            }
-            if (round & 3) == 0 {
-                gbuf[6..8].copy_from_slice(&12u16.to_be_bytes());
-                gbuf[8..10].copy_from_slice(&32u16.to_be_bytes());
-                gbuf[12..14].copy_from_slice(&1u16.to_be_bytes());
-                gbuf[14..18].copy_from_slice(b"kern");
-            }
-            let len = (rng as usize) % gbuf.len();
-            let _ = FontFace::bake_gpos_ascii_kern(&gbuf[..len], &fake_gids);
-        }
-
         // Real 14-prompt scaling benchmark (live PTT when available, else deterministic 14-prompt fixture)
         let mut scale_cat = if let Ok(ptt_src) = crate::source::PttPromptSource::from_env() {
             let empty_sec = SopsSecretSource { files: Vec::new(), scan_dir: None };
@@ -2808,12 +2668,8 @@ mod tests {
         );
 
         let fonts = FontStack::load_system()?;
-        let kern_pairs = [('A', 'V'), ('T', 'o'), ('V', 'a'), ('W', 'a'), ('Y', 'o'), ('P', '.'), ('F', 'a')]
-            .into_iter()
-            .filter(|&(a, b)| fonts.pair_kern_px(a, b, 16.0).abs() > 0.001)
-            .count();
-        assert!(kern_pairs >= 4, "GPOS pair kerning failed on standard pairs");
-        println!("PASS: Cycle-safe FontStack + FreeType (.otf/.ttf) + OpenType GPOS bounds-checked kerning verified");
+        assert!(fonts.char_step_px(16.0, 'A') > 4.0 && fonts.char_step_px(16.0, '£') > 4.0);
+        println!("PASS: Native Fontconfig + FreeType FontStack verified");
         Ok(())
     }
 
