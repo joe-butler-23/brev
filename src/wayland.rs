@@ -100,9 +100,9 @@ pub const XKB_KEY_DOWN: u32 = 0xff54;
 pub const XKB_KEY_PAGE_UP: u32 = 0xff55;
 pub const XKB_KEY_PAGE_DOWN: u32 = 0xff56;
 pub const XKB_KEY_END: u32 = 0xff57;
-pub const XKB_KEY_INSERT: u32 = 0xff63;
 pub const XKB_KEY_KP_ENTER: u32 = 0xff8d;
 pub const XKB_KEY_SHIFT_L: u32 = 0xffe1;
+pub const XKB_KEY_CONTROL_L: u32 = 0xffe3;
 pub const XKB_KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 pub const XKB_KEY_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
 
@@ -200,7 +200,8 @@ pub struct KeyMapInv {
     pub tab: u32,
     pub ret: u32,
     pub left: u32,
-    pub ins: u32,
+    pub ctrl_key: u32,
+    pub ctrl_mask: u32,
     pub shift_key: u32,
     pub shift_mask: u32,
     pub level3_key: u32,
@@ -211,6 +212,7 @@ impl KeyMapInv {
     fn from_keymap(km: *mut XkbKeymap, mm: ModMasks) -> Self {
         let mut inv = Self {
             chars: HashMap::with_capacity(128),
+            ctrl_mask: mm.ctrl,
             shift_mask: mm.shift,
             level3_mask: mm.level3,
             ..Self::default()
@@ -239,7 +241,7 @@ impl KeyMapInv {
                         XKB_KEY_TAB if inv.tab == 0 => inv.tab = ev,
                         XKB_KEY_RETURN if inv.ret == 0 => inv.ret = ev,
                         XKB_KEY_LEFT if inv.left == 0 => inv.left = ev,
-                        XKB_KEY_INSERT if inv.ins == 0 => inv.ins = ev,
+                        XKB_KEY_CONTROL_L if inv.ctrl_key == 0 => inv.ctrl_key = ev,
                         XKB_KEY_SHIFT_L if inv.shift_key == 0 => inv.shift_key = ev,
                         XKB_KEY_ISO_LEVEL3_SHIFT if inv.level3_key == 0 => inv.level3_key = ev,
                         _ => {}
@@ -784,7 +786,6 @@ struct WlCore {
     pending_offer: (u32, u8),
     sel_offer: (u32, u8),
     own_clipboard: Option<(u32, ZeroBytes)>,
-    own_primary: Option<(u32, ZeroBytes)>,
     clipboard_sends: u64,
 
     scale: u32,
@@ -1110,10 +1111,6 @@ impl WlCore {
                     }
                     if offer_id == 0 {
                         self.sel_offer = (0, 0);
-                        if let Some((old_src, _)) = self.own_clipboard.take() {
-                            self.tx.req(old_src, 1, &[]);
-                            self.events.push_back(WlEvent::ClipboardCancelled);
-                        }
                     } else if offer_id == self.pending_offer.0 {
                         self.sel_offer = self.pending_offer;
                         self.pending_offer = (0, 0);
@@ -1157,13 +1154,8 @@ impl WlCore {
 
         if kind == ObjKind::DataControlSource {
             if op == 0 {
-                let data = self
-                    .own_clipboard
-                    .as_ref()
-                    .filter(|&&(id, _)| id == oid)
-                    .or_else(|| self.own_primary.as_ref().filter(|&&(id, _)| id == oid))
-                    .map(|(_, d)| d);
-                if let Some(data) = data
+                if let Some((src_id, ref data)) = self.own_clipboard
+                    && oid == src_id
                     && let Some(ofd) = ev_fd.take()
                 {
                     let wfd = ofd.take();
@@ -1173,15 +1165,12 @@ impl WlCore {
                     }
                     self.clipboard_sends = self.clipboard_sends.wrapping_add(1);
                 }
-            } else if op == 1 {
-                if self.own_clipboard.as_ref().is_some_and(|&(id, _)| id == oid) {
-                    self.own_clipboard = None;
-                    self.tx.req(oid, 1, &[]);
-                    self.events.push_back(WlEvent::ClipboardCancelled);
-                } else if self.own_primary.as_ref().is_some_and(|&(id, _)| id == oid) {
-                    self.own_primary = None;
-                    self.tx.req(oid, 1, &[]);
-                }
+            } else if op == 1
+                && self.own_clipboard.as_ref().is_some_and(|&(id, _)| id == oid)
+            {
+                self.own_clipboard = None;
+                self.tx.req(oid, 1, &[]);
+                self.events.push_back(WlEvent::ClipboardCancelled);
             }
         }
     }
@@ -1240,7 +1229,6 @@ impl WaylandEngine {
                 pending_offer: (0, 0),
                 sel_offer: (0, 0),
                 own_clipboard: None,
-                own_primary: None,
                 clipboard_sends: 0,
                 scale: 1,
                 overlay: None,
@@ -1547,42 +1535,21 @@ impl WaylandEngine {
         })
     }
 
-    fn make_text_source(&mut self) -> u32 {
+    pub fn set_clipboard(&mut self, bytes: Vec<u8>) {
+        if self.c.dc_mgr_id == 0 || self.c.dc_dev_id == 0 {
+            return;
+        }
+        let old = self.c.own_clipboard.take();
         let src = self.c.alloc_id(ObjKind::DataControlSource);
         self.c.tx.req(self.c.dc_mgr_id, 0, &[Arg::U(src)]);
         for mime in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
             self.c.tx.req(src, 0, &[Arg::S(mime)]);
         }
-        src
-    }
-
-    pub fn set_clipboard(&mut self, bytes: Vec<u8>) {
-        if self.c.dc_mgr_id == 0 || self.c.dc_dev_id == 0 {
-            return;
-        }
-        if let Some((old_src, _)) = self.c.own_clipboard.take() {
-            self.c.tx.req(old_src, 1, &[]);
-        }
-        let src = self.make_text_source();
         self.c.tx.req(self.c.dc_dev_id, 0, &[Arg::U(src)]);
-        self.c.own_clipboard = Some((src, ZeroBytes(bytes)));
-        let _ = self.c.flush();
-    }
-
-    fn set_primary(&mut self, bytes: Option<Vec<u8>>) {
-        if self.c.dc_mgr_id == 0 || self.c.dc_dev_id == 0 {
-            return;
-        }
-        if let Some((old_src, _)) = self.c.own_primary.take() {
+        if let Some((old_src, _)) = old {
             self.c.tx.req(old_src, 1, &[]);
         }
-        if let Some(b) = bytes {
-            let src = self.make_text_source();
-            self.c.tx.req(self.c.dc_dev_id, 2, &[Arg::U(src)]);
-            self.c.own_primary = Some((src, ZeroBytes(b)));
-        } else {
-            self.c.tx.req(self.c.dc_dev_id, 2, &[Arg::U(0)]);
-        }
+        self.c.own_clipboard = Some((src, ZeroBytes(bytes)));
         let _ = self.c.flush();
     }
 }
@@ -1681,22 +1648,26 @@ pub fn plan_type_ops(
     }
 }
 
-/// Universal `Shift+Insert` paste chord: pastes CLIPBOARD in browsers/GUI and PRIMARY in Kitty/terminals.
+/// Universal `Ctrl+Shift+V` clipboard paste chord: pastes plain-text CLIPBOARD in both Kitty/terminals and Brave/Chromium/GUI.
 pub fn plan_paste_ops(inv: &KeyMapInv, backspaces: usize, out: &mut Vec<VkbdOp>) {
     out.clear();
     for _ in 0..backspaces {
         out.push(VkbdOp::Key(inv.bksp, 1));
         out.push(VkbdOp::Key(inv.bksp, 0));
     }
-    let mut mods = 0u32;
-    transition_mods(inv, &mut mods, inv.shift_mask, out);
-    out.push(VkbdOp::Key(inv.ins, 1));
-    out.push(VkbdOp::Key(inv.ins, 0));
-    transition_mods(inv, &mut mods, 0, out);
+    let Some(&(v_ev, _)) = inv.chars.get(&'v') else { return };
+    out.push(VkbdOp::Key(inv.ctrl_key, 1));
+    out.push(VkbdOp::Key(inv.shift_key, 1));
+    out.push(VkbdOp::Mods(inv.ctrl_mask | inv.shift_mask));
+    out.push(VkbdOp::Key(v_ev, 1));
+    out.push(VkbdOp::Key(v_ev, 0));
+    out.push(VkbdOp::Key(inv.shift_key, 0));
+    out.push(VkbdOp::Key(inv.ctrl_key, 0));
+    out.push(VkbdOp::Mods(0));
 }
 
 /// Replays a compiled XKB keymap + `VkbdOp` stream through real `libxkbcommon` (zero-proxy verification helper).
-/// Returns `(typed_utf8, shift_insert_count, backspaces, left_arrows, final_mods)`.
+/// Returns `(typed_utf8, ctrl_shift_v_count, backspaces, left_arrows, final_mods)`.
 #[cfg(test)]
 pub fn replay_vkbd_through_xkb(
     keymap_nul: &[u8],
@@ -1720,7 +1691,8 @@ pub fn replay_vkbd_through_xkb(
         }
         return Err("xkb_state_new failed".into());
     }
-    let shift_mask = ModMasks::from_keymap(km).shift;
+    let mm = ModMasks::from_keymap(km);
+    let paste_mods = mm.ctrl | mm.shift;
     let mut out = String::new();
     let mut pastes = 0usize;
     let mut bksp = 0usize;
@@ -1739,7 +1711,9 @@ pub fn replay_vkbd_through_xkb(
                     XKB_KEY_LEFT => lefts += 1,
                     XKB_KEY_RETURN => out.push('\n'),
                     XKB_KEY_TAB => out.push('\t'),
-                    XKB_KEY_INSERT if (cur_mods & shift_mask) != 0 => pastes += 1,
+                    s if (s == b'v' as u32 || s == b'V' as u32) && (cur_mods & paste_mods) == paste_mods => {
+                        pastes += 1;
+                    }
                     0xfe03 | 0xffe1..=0xffee => {}
                     _ => {
                         let mut raw = [0i8; 16];
@@ -1810,21 +1784,43 @@ impl WaylandEngine {
     }
 
     fn wait_clipboard_send(&mut self, sends_before: u64, timeout_ms: u32) {
+        let mut last_send = sends_before;
         let deadline = unsafe { br_monotonic_ms() }.wrapping_add(timeout_ms);
+        let mut quiet_deadline: Option<u32> = None;
         loop {
-            if self.c.clipboard_sends != sends_before
-                || (self.c.own_clipboard.is_none() && self.c.own_primary.is_none())
-            {
+            if self.c.own_clipboard.is_none() {
                 break;
+            }
+            if self.c.clipboard_sends != last_send {
+                last_send = self.c.clipboard_sends;
+                // Keep source live briefly after a read so multi-pass readers (Chromium/Brave Ozone)
+                // finish follow-up `wl_data_offer.receive()` calls before we restore the previous clipboard.
+                quiet_deadline = Some(unsafe { br_monotonic_ms() }.wrapping_add(25));
             }
             let now = unsafe { br_monotonic_ms() };
-            let rem = deadline.wrapping_sub(now);
-            if rem == 0 || rem > timeout_ms {
+            let rem_total = deadline.wrapping_sub(now);
+            if rem_total == 0 || rem_total > timeout_ms {
                 break;
             }
-            let r = unsafe { br_poll_readable(self.c.fd, rem as i32) };
+            let wait_ms = match quiet_deadline {
+                Some(qd) => {
+                    let rem_q = qd.wrapping_sub(now);
+                    if rem_q == 0 || rem_q > 25 {
+                        break;
+                    }
+                    rem_q.min(rem_total)
+                }
+                None => rem_total,
+            };
+            let r = unsafe { br_poll_readable(self.c.fd, wait_ms as i32) };
             if r <= 0 {
-                break;
+                if quiet_deadline.is_some() {
+                    break;
+                }
+                if r < 0 {
+                    break;
+                }
+                continue;
             }
             if self.pump_nonblocking().is_err() {
                 break;
@@ -1839,9 +1835,7 @@ impl WaylandEngine {
         cursor_back_chars: usize,
     ) -> Result<(), String> {
         let prev_clip = self.read_clipboard();
-        let bytes = text.as_bytes().to_vec();
-        self.set_clipboard(bytes.clone());
-        self.set_primary(Some(bytes));
+        self.set_clipboard(text.as_bytes().to_vec());
         let _ = self.roundtrip();
         let sends_before = self.c.clipboard_sends;
 
@@ -1860,7 +1854,6 @@ impl WaylandEngine {
             self.send_vkbd_ops(&ops)?;
         }
 
-        self.set_primary(None);
         if let Some(old) = prev_clip {
             self.set_clipboard(old);
         }

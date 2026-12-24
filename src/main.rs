@@ -1955,7 +1955,7 @@ mod tests {
         let inv = xkb.inv();
         let raw_km = xkb.raw_keymap();
         assert!(!raw_km.is_empty());
-        assert!(inv.bksp > 0 && inv.tab > 0 && inv.ret > 0 && inv.left > 0 && inv.ins > 0 && inv.shift_key > 0);
+        assert!(inv.bksp > 0 && inv.tab > 0 && inv.ret > 0 && inv.left > 0 && inv.ctrl_key > 0 && inv.shift_key > 0);
 
         // 0. Routing policy invariants: secrets & non-text clipboards (e.g. PNG screenshots) NEVER use clipboard paste.
         assert!(!should_use_paste(500, true, true, true, false), "secret must NEVER route to clipboard");
@@ -2007,12 +2007,12 @@ mod tests {
             assert_eq!(final_mods, 0, "dangling modifier mask after typing");
         }
 
-        // 2. Universal Shift+Insert paste chord decoded through real libxkbcommon against the live `gb` keymap.
+        // 2. Universal Ctrl+Shift+V paste chord decoded through real libxkbcommon against the live `gb` keymap.
         plan_paste_ops(inv, 4, &mut ops);
         let (pdec, pastes, pbk, plf, pmod) =
-            replay_vkbd_through_xkb(raw_km, &ops).expect("Shift+Insert XKB replay failed");
+            replay_vkbd_through_xkb(raw_km, &ops).expect("Ctrl+Shift+V XKB replay failed");
         assert!(pdec.is_empty());
-        assert_eq!(pastes, 1, "paste chord must decode as exact Shift+Insert");
+        assert_eq!(pastes, 1, "paste chord must decode as exact Ctrl+Shift+V");
         assert_eq!((pbk, plf, pmod), (4, 0, 0));
 
         // 3. 5,000-string randomized fuzz test over all printable ASCII + UK £/¬/€ + \n/\t:
@@ -2064,9 +2064,77 @@ mod tests {
             }
         }
         let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+
+        // 4. Exhaustive fidelity check across EVERY live PTT prompt (100% of user's real catalog).
+        let mut live_checked = 0usize;
+        if let Ok(ptt_src) = crate::source::PttPromptSource::from_env() {
+            let empty_sec = SopsSecretSource { files: Vec::new(), scan_dir: None };
+            let live_cat = load_catalog_from(&ptt_src, &empty_sec);
+            for ent in &live_cat.entries {
+                let exp = live_cat.expand_ephemeral(ent, CaseStyle::AsIs);
+                let all_in_km = inv.can_type_all(&exp.text);
+                let char_count = exp.text.chars().count();
+                if should_use_paste(char_count, all_in_km, ent.is_secret(), true, false) {
+                    plan_paste_ops(inv, 0, &mut ops);
+                    let (_, pastes, _, _, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
+                    assert_eq!((pastes, fm), (1, 0), "paste failed for {}", live_cat.primary(ent));
+                } else {
+                    assert!(all_in_km, "prompt {} routed to typing with unmapped char", live_cat.primary(ent));
+                    plan_type_ops(inv, 0, &exp.text, exp.cursor_back_chars, &mut ops);
+                    let (dec, _, _, lf, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
+                    assert_eq!(dec, &*exp.text, "GB XKB mismatch on live prompt {}", live_cat.primary(ent));
+                    assert_eq!((lf, fm), (exp.cursor_back_chars, 0));
+                }
+                live_checked += 1;
+            }
+        }
         println!(
-            "PASS: Live GB libxkbcommon inversion + Shift+Insert paste + 5,000-string fuzz ({total_chars} chars in {plan_ms:.2} ms)"
+            "PASS: Live GB libxkbcommon inversion + Ctrl+Shift+V paste + {live_checked} live PTT prompts + 5,000-string fuzz ({total_chars} chars in {plan_ms:.2} ms)"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn e2e_live_hyprland_all_prompts() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpStream;
+
+        let addr = std::env::var("BREV_E2E_CTRL").expect("BREV_E2E_CTRL=127.0.0.1:PORT required");
+        let stream = TcpStream::connect(&addr).expect("connect to E2E harness");
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+
+        let ptt_src = crate::source::PttPromptSource::from_env().expect("ptt binary required");
+        let empty_sec = SopsSecretSource { files: Vec::new(), scan_dir: None };
+        let live_cat = load_catalog_from(&ptt_src, &empty_sec);
+        assert!(!live_cat.entries.is_empty(), "no live PTT prompts found");
+
+        let mut wl = WaylandEngine::connect().expect("WaylandEngine::connect failed");
+        for ent in &live_cat.entries {
+            let trig = live_cat.primary(ent);
+            let exp = live_cat.expand_ephemeral(ent, CaseStyle::AsIs);
+            let expected_hex: String = exp.text.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            writeln!(writer, "PREP {trig} {expected_hex}").unwrap();
+            writer.flush().unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "GO", "harness did not reply GO for {trig}: {line:?}");
+
+            let t0 = Instant::now();
+            wl.inject_expansion(0, &exp.text, exp.cursor_back_chars, ent.is_secret())
+                .unwrap_or_else(|e| panic!("inject_expansion failed on {trig}: {e}"));
+            let inject_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            writeln!(writer, "SENT {trig} {inject_ms:.3}").unwrap();
+            writer.flush().unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let resp = line.trim();
+            assert!(resp.starts_with("OK "), "E2E MISMATCH on {trig}: {resp}");
+            println!("E2E {trig:<6} len={:<4} inject={inject_ms:>6.2}ms  {resp}", exp.text.len());
+        }
+        writeln!(writer, "DONE").unwrap();
+        writer.flush().unwrap();
     }
 
     #[test]
