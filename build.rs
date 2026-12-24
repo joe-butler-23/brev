@@ -83,7 +83,7 @@ fn main() {
     let lib = out_dir.join("libos_shim.a");
 
     let st = Command::new("cc")
-        .args(["-std=c11", "-D_GNU_SOURCE", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC"])
+        .args(["-std=c11", "-D_GNU_SOURCE", "-Os", "-Wall", "-Wextra", "-Werror", "-fPIC"])
         .arg(format!("-I{}", ft_inc.display()))
         .args(["-c", "src/os_shim.c", "-o"])
         .arg(&obj)
