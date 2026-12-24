@@ -1,6 +1,5 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
-use std::fmt::{self, Write as _};
 use std::ptr;
 
 unsafe extern "C" {
@@ -49,6 +48,27 @@ unsafe extern "C" {
     fn xkb_state_key_get_one_sym(st: *mut XkbState, key: u32) -> u32;
     fn xkb_state_key_get_utf8(st: *mut XkbState, key: u32, buf: *mut i8, size: usize) -> i32;
     fn xkb_keymap_mod_get_index(km: *mut XkbKeymap, name: *const i8) -> u32;
+    fn xkb_keymap_get_as_string(km: *mut XkbKeymap, format: u32) -> *mut i8;
+    fn xkb_keymap_min_keycode(km: *mut XkbKeymap) -> u32;
+    fn xkb_keymap_max_keycode(km: *mut XkbKeymap) -> u32;
+    fn xkb_keymap_num_levels_for_key(km: *mut XkbKeymap, key: u32, layout: u32) -> u32;
+    fn xkb_keymap_key_get_syms_by_level(
+        km: *mut XkbKeymap,
+        key: u32,
+        layout: u32,
+        level: u32,
+        syms_out: *mut *const u32,
+    ) -> i32;
+    fn xkb_keymap_key_get_mods_for_level(
+        km: *mut XkbKeymap,
+        key: u32,
+        layout: u32,
+        level: u32,
+        masks_out: *mut u32,
+        masks_size: usize,
+    ) -> usize;
+    fn xkb_keysym_to_utf32(keysym: u32) -> u32;
+    fn free(ptr: *mut std::ffi::c_void);
 }
 
 #[repr(C)]
@@ -80,8 +100,11 @@ pub const XKB_KEY_DOWN: u32 = 0xff54;
 pub const XKB_KEY_PAGE_UP: u32 = 0xff55;
 pub const XKB_KEY_PAGE_DOWN: u32 = 0xff56;
 pub const XKB_KEY_END: u32 = 0xff57;
+pub const XKB_KEY_INSERT: u32 = 0xff63;
 pub const XKB_KEY_KP_ENTER: u32 = 0xff8d;
+pub const XKB_KEY_SHIFT_L: u32 = 0xffe1;
 pub const XKB_KEY_ISO_LEFT_TAB: u32 = 0xfe20;
+pub const XKB_KEY_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
 
 const XKB_STATE_MODS_DEPRESSED: u32 = 1;
 const XKB_STATE_MODS_LATCHED: u32 = 2;
@@ -148,6 +171,7 @@ struct ModMasks {
     alt: u32,
     shift: u32,
     logo: u32,
+    level3: u32,
     chord: u32,
 }
 
@@ -157,8 +181,102 @@ impl ModMasks {
             let idx = unsafe { xkb_keymap_mod_get_index(km, name.as_ptr()) };
             if idx < 32 { 1u32 << idx } else { 0 }
         };
-        let (ctrl, alt, shift, logo) = (bit(c"Control"), bit(c"Mod1"), bit(c"Shift"), bit(c"Mod4"));
-        Self { ctrl, alt, shift, logo, chord: ctrl | alt | logo }
+        let (ctrl, alt, shift, logo, level3) = (
+            bit(c"Control"),
+            bit(c"Mod1"),
+            bit(c"Shift"),
+            bit(c"Mod4"),
+            bit(c"Mod5"),
+        );
+        Self { ctrl, alt, shift, logo, level3, chord: ctrl | alt | logo }
+    }
+}
+
+/// Inverted lookup table derived directly from the live `libxkbcommon` keymap (zero hardcoded layouts).
+#[derive(Default)]
+pub struct KeyMapInv {
+    pub chars: HashMap<char, (u32, u32)>,
+    pub bksp: u32,
+    pub tab: u32,
+    pub ret: u32,
+    pub left: u32,
+    pub ins: u32,
+    pub shift_key: u32,
+    pub shift_mask: u32,
+    pub level3_key: u32,
+    pub level3_mask: u32,
+}
+
+impl KeyMapInv {
+    fn from_keymap(km: *mut XkbKeymap, mm: ModMasks) -> Self {
+        let mut inv = Self {
+            chars: HashMap::with_capacity(128),
+            shift_mask: mm.shift,
+            level3_mask: mm.level3,
+            ..Self::default()
+        };
+        if km.is_null() {
+            return inv;
+        }
+        let min_kc = unsafe { xkb_keymap_min_keycode(km) }.max(8);
+        let max_kc = unsafe { xkb_keymap_max_keycode(km) };
+        let allowed_mods = mm.shift | mm.level3;
+        let mut masks = [0u32; 8];
+
+        for kc in min_kc..=max_kc {
+            let ev = kc - 8;
+            let nlev = unsafe { xkb_keymap_num_levels_for_key(km, kc, 0) };
+            for lev in 0..nlev {
+                let mut syms: *const u32 = ptr::null();
+                let nsyms = unsafe { xkb_keymap_key_get_syms_by_level(km, kc, 0, lev, &mut syms) };
+                if nsyms != 1 || syms.is_null() {
+                    continue;
+                }
+                let sym = unsafe { *syms };
+                if lev == 0 {
+                    match sym {
+                        XKB_KEY_BACKSPACE if inv.bksp == 0 => inv.bksp = ev,
+                        XKB_KEY_TAB if inv.tab == 0 => inv.tab = ev,
+                        XKB_KEY_RETURN if inv.ret == 0 => inv.ret = ev,
+                        XKB_KEY_LEFT if inv.left == 0 => inv.left = ev,
+                        XKB_KEY_INSERT if inv.ins == 0 => inv.ins = ev,
+                        XKB_KEY_SHIFT_L if inv.shift_key == 0 => inv.shift_key = ev,
+                        XKB_KEY_ISO_LEVEL3_SHIFT if inv.level3_key == 0 => inv.level3_key = ev,
+                        _ => {}
+                    }
+                }
+                // Printable chars come strictly from safe physical PC105 evdev keys (`< 108`), excluding numpad keysyms.
+                if ev >= 108 || (0xff80..=0xffbd).contains(&sym) {
+                    continue;
+                }
+                let cp = unsafe { xkb_keysym_to_utf32(sym) };
+                let Some(ch) = char::from_u32(cp) else { continue };
+                if ch < ' ' || ch == '\x7f' {
+                    continue;
+                }
+                let nm = unsafe { xkb_keymap_key_get_mods_for_level(km, kc, 0, lev, masks.as_mut_ptr(), masks.len()) };
+                let Some(best_mask) = masks[..nm]
+                    .iter()
+                    .copied()
+                    .filter(|&m| (m & !allowed_mods) == 0)
+                    .min_by_key(|m| m.count_ones())
+                else {
+                    continue;
+                };
+                match inv.chars.get(&ch) {
+                    Some(&(_, old_m)) if old_m.count_ones() <= best_mask.count_ones() => {}
+                    _ => {
+                        inv.chars.insert(ch, (ev, best_mask));
+                    }
+                }
+            }
+        }
+        inv
+    }
+
+    pub fn can_type_all(&self, text: &str) -> bool {
+        text.chars()
+            .all(|ch| matches!(ch, '\n' | '\r' | '\t') || self.chars.contains_key(&ch))
     }
 }
 
@@ -167,6 +285,8 @@ pub struct XkbCore {
     km: *mut XkbKeymap,
     wl_st: *mut XkbState,
     mod_masks: ModMasks,
+    raw_keymap: Vec<u8>,
+    inv: KeyMapInv,
     pub keymap_gen: u64,
     pub wl_locked_mods: u32,
     pub wl_group: u32,
@@ -184,11 +304,33 @@ impl XkbCore {
             km: ptr::null_mut(),
             wl_st: ptr::null_mut(),
             mod_masks: ModMasks::default(),
+            raw_keymap: Vec::new(),
+            inv: KeyMapInv::default(),
             keymap_gen: 0,
             wl_locked_mods: 0,
             wl_group: 0,
             mod_gen: 0,
         })
+    }
+
+    #[inline]
+    pub fn inv(&self) -> &KeyMapInv {
+        &self.inv
+    }
+
+    #[inline]
+    pub fn raw_keymap(&self) -> &[u8] {
+        &self.raw_keymap
+    }
+
+    fn serialize_keymap(km: *mut XkbKeymap) -> Vec<u8> {
+        let p = unsafe { xkb_keymap_get_as_string(km, 1) };
+        if p.is_null() {
+            return Vec::new();
+        }
+        let bytes = unsafe { std::ffi::CStr::from_ptr(p).to_bytes_with_nul().to_vec() };
+        unsafe { free(p as *mut std::ffi::c_void) };
+        bytes
     }
 
     pub fn ensure_fallback_gb(&mut self) {
@@ -206,6 +348,8 @@ impl XkbCore {
         if !km.is_null() {
             self.wl_st = unsafe { xkb_state_new(km) };
             self.mod_masks = ModMasks::from_keymap(km);
+            self.raw_keymap = Self::serialize_keymap(km);
+            self.inv = KeyMapInv::from_keymap(km, self.mod_masks);
             self.km = km;
             self.keymap_gen = 1;
         }
@@ -225,17 +369,22 @@ impl XkbCore {
             return;
         }
         let slice = unsafe { std::slice::from_raw_parts(p, size) };
-        // Hard firewall against self-poisoning (`C2`): ignore our own ephemeral `xkb_keycodes "brev"` virtual keymap echo!
-        if slice.windows(19).any(|w| w == b"xkb_keycodes \"brev\"") {
+        let trimmed = slice.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        if trimmed > 0 && self.raw_keymap.len() == trimmed + 1 && self.raw_keymap[..trimmed] == slice[..trimmed] {
             unsafe { br_munmap(p as *mut u8, size) };
             return;
         }
-        let trimmed = slice.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
         let km = if trimmed > 0 {
             unsafe { xkb_keymap_new_from_buffer(self.ctx, p as *const i8, trimmed, 1, 0) }
         } else {
             ptr::null_mut()
         };
+        let mut raw = Vec::new();
+        if !km.is_null() {
+            raw.reserve_exact(trimmed + 1);
+            raw.extend_from_slice(&slice[..trimmed]);
+            raw.push(0);
+        }
         unsafe { br_munmap(p as *mut u8, size) };
         if !km.is_null() {
             let st = unsafe { xkb_state_new(km) };
@@ -252,6 +401,8 @@ impl XkbCore {
                 self.km = km;
                 self.wl_st = st;
                 self.mod_masks = ModMasks::from_keymap(km);
+                self.raw_keymap = raw;
+                self.inv = KeyMapInv::from_keymap(km, self.mod_masks);
                 self.keymap_gen += 1;
             } else {
                 unsafe { xkb_keymap_unref(km) };
@@ -613,7 +764,7 @@ struct WlCore {
     layer_shell_id: u32,
     vkbd_mgr_id: u32,
     vkbd_id: u32,
-    vkbd_km_us: bool,
+    vkbd_km_gen: u64,
     dc_mgr_id: u32,
     dc_dev_id: u32,
     lock_mgr_id: u32,
@@ -621,10 +772,9 @@ struct WlCore {
     toplevel_mgr_id: u32,
     focus_grab_mgr_id: u32,
 
-    // Server-created foreign toplevel handles (`oid >= 0xFF00_0000`): (oid, pending_activated, committed_activated, is_terminal)
-    toplevels: Vec<(u32, bool, bool, bool)>,
+    // Server-created foreign toplevel handles (`oid >= 0xFF00_0000`): (oid, pending_activated, committed_activated)
+    toplevels: Vec<(u32, bool, bool)>,
     focused_toplevel: u32,
-    focused_is_terminal: bool,
 
     xkb: XkbCore,
     repeat_rate_hz: u32,
@@ -634,6 +784,7 @@ struct WlCore {
     pending_offer: (u32, u8),
     sel_offer: (u32, u8),
     own_clipboard: Option<(u32, ZeroBytes)>,
+    own_primary: Option<(u32, ZeroBytes)>,
     clipboard_sends: u64,
 
     scale: u32,
@@ -796,24 +947,15 @@ impl WlCore {
 
         if kind == ObjKind::ToplevelMgr && op == 0 {
             let tid = u32_at(0);
-            if tid != 0 && !self.toplevels.iter().any(|&(id, _, _, _)| id == tid) {
-                self.toplevels.push((tid, false, false, false));
+            if tid != 0 && !self.toplevels.iter().any(|&(id, _, _)| id == tid) {
+                self.toplevels.push((tid, false, false));
             }
             return;
         }
 
-        // Server-allocated `zwlr_foreign_toplevel_handle_v1` events (`app_id=1, state=4, done=5, closed=6`; `destroy` req=7)
-        if let Some(tpos) = self.toplevels.iter().position(|&(id, _, _, _)| id == oid) {
+        // Server-allocated `zwlr_foreign_toplevel_handle_v1` events (`state=4, done=5, closed=6`; `destroy` req=7)
+        if let Some(tpos) = self.toplevels.iter().position(|&(id, _, _)| id == oid) {
             match op {
-                1 => {
-                    let mut off = 0;
-                    let app_id = Self::read_wire_str(pl, &mut off);
-                    let is_term = is_terminal_app_id(app_id);
-                    self.toplevels[tpos].3 = is_term;
-                    if self.focused_toplevel == oid {
-                        self.focused_is_terminal = is_term;
-                    }
-                }
                 4 => {
                     let arr_bytes = u32_at(0) as usize;
                     let mut active = false;
@@ -830,12 +972,7 @@ impl WlCore {
                 5 => {
                     let pend = self.toplevels[tpos].1;
                     self.toplevels[tpos].2 = pend;
-                    let (new_focus, is_term) = self
-                        .toplevels
-                        .iter()
-                        .find(|&&(_, _, act, _)| act)
-                        .map_or((0, false), |&(id, _, _, term)| (id, term));
-                    self.focused_is_terminal = is_term;
+                    let new_focus = self.toplevels.iter().find(|&&(_, _, act)| act).map_or(0, |&(id, _, _)| id);
                     if new_focus != self.focused_toplevel {
                         let had_prev = self.focused_toplevel != 0;
                         self.focused_toplevel = new_focus;
@@ -850,7 +987,6 @@ impl WlCore {
                     self.tx.req(oid, 7, &[]);
                     if was_focused {
                         self.focused_toplevel = 0;
-                        self.focused_is_terminal = false;
                         self.events.push_back(WlEvent::FocusChanged);
                     }
                 }
@@ -1021,9 +1157,13 @@ impl WlCore {
 
         if kind == ObjKind::DataControlSource {
             if op == 0 {
-                // Only write clipboard bytes if `oid` is still the active source; otherwise `ev_fd` auto-closes on drop!
-                if let Some((src_id, ref data)) = self.own_clipboard
-                    && oid == src_id
+                let data = self
+                    .own_clipboard
+                    .as_ref()
+                    .filter(|&&(id, _)| id == oid)
+                    .or_else(|| self.own_primary.as_ref().filter(|&&(id, _)| id == oid))
+                    .map(|(_, d)| d);
+                if let Some(data) = data
                     && let Some(ofd) = ev_fd.take()
                 {
                     let wfd = ofd.take();
@@ -1034,31 +1174,16 @@ impl WlCore {
                     self.clipboard_sends = self.clipboard_sends.wrapping_add(1);
                 }
             } else if op == 1 {
-                let was_active = self.own_clipboard.as_ref().is_some_and(|&(src_id, _)| src_id == oid);
-                if was_active {
+                if self.own_clipboard.as_ref().is_some_and(|&(id, _)| id == oid) {
                     self.own_clipboard = None;
                     self.tx.req(oid, 1, &[]);
                     self.events.push_back(WlEvent::ClipboardCancelled);
+                } else if self.own_primary.as_ref().is_some_and(|&(id, _)| id == oid) {
+                    self.own_primary = None;
+                    self.tx.req(oid, 1, &[]);
                 }
             }
         }
-    }
-}
-
-struct SliceWriter<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl<'a> fmt::Write for SliceWriter<'a> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let b = s.as_bytes();
-        if self.pos + b.len() > self.buf.len() {
-            return Err(fmt::Error);
-        }
-        self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
-        self.pos += b.len();
-        Ok(())
     }
 }
 
@@ -1099,7 +1224,7 @@ impl WaylandEngine {
                 layer_shell_id: 0,
                 vkbd_mgr_id: 0,
                 vkbd_id: 0,
-                vkbd_km_us: false,
+                vkbd_km_gen: 0,
                 dc_mgr_id: 0,
                 dc_dev_id: 0,
                 lock_mgr_id: 0,
@@ -1108,7 +1233,6 @@ impl WaylandEngine {
                 focus_grab_mgr_id: 0,
                 toplevels: Vec::new(),
                 focused_toplevel: 0,
-                focused_is_terminal: false,
                 xkb,
                 repeat_rate_hz: 30,
                 repeat_delay_ms: 250,
@@ -1116,6 +1240,7 @@ impl WaylandEngine {
                 pending_offer: (0, 0),
                 sel_offer: (0, 0),
                 own_clipboard: None,
+                own_primary: None,
                 clipboard_sends: 0,
                 scale: 1,
                 overlay: None,
@@ -1422,6 +1547,15 @@ impl WaylandEngine {
         })
     }
 
+    fn make_text_source(&mut self) -> u32 {
+        let src = self.c.alloc_id(ObjKind::DataControlSource);
+        self.c.tx.req(self.c.dc_mgr_id, 0, &[Arg::U(src)]);
+        for mime in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
+            self.c.tx.req(src, 0, &[Arg::S(mime)]);
+        }
+        src
+    }
+
     pub fn set_clipboard(&mut self, bytes: Vec<u8>) {
         if self.c.dc_mgr_id == 0 || self.c.dc_dev_id == 0 {
             return;
@@ -1429,13 +1563,26 @@ impl WaylandEngine {
         if let Some((old_src, _)) = self.c.own_clipboard.take() {
             self.c.tx.req(old_src, 1, &[]);
         }
-        let src = self.c.alloc_id(ObjKind::DataControlSource);
-        self.c.tx.req(self.c.dc_mgr_id, 0, &[Arg::U(src)]);
-        for mime in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
-            self.c.tx.req(src, 0, &[Arg::S(mime)]);
-        }
+        let src = self.make_text_source();
         self.c.tx.req(self.c.dc_dev_id, 0, &[Arg::U(src)]);
         self.c.own_clipboard = Some((src, ZeroBytes(bytes)));
+        let _ = self.c.flush();
+    }
+
+    fn set_primary(&mut self, bytes: Option<Vec<u8>>) {
+        if self.c.dc_mgr_id == 0 || self.c.dc_dev_id == 0 {
+            return;
+        }
+        if let Some((old_src, _)) = self.c.own_primary.take() {
+            self.c.tx.req(old_src, 1, &[]);
+        }
+        if let Some(b) = bytes {
+            let src = self.make_text_source();
+            self.c.tx.req(self.c.dc_dev_id, 2, &[Arg::U(src)]);
+            self.c.own_primary = Some((src, ZeroBytes(b)));
+        } else {
+            self.c.tx.req(self.c.dc_dev_id, 2, &[Arg::U(0)]);
+        }
         let _ = self.c.flush();
     }
 }
@@ -1449,174 +1596,21 @@ impl crate::textarea::Clipboard for WaylandEngine {
     }
 }
 
-// --- Single-Source-of-Truth Real PC105 Physical Evdev Keymap & Injection Planner ---
+// --- Live-Keymap Virtual Keyboard & Universal Shift+Insert Clipboard-Paste Planner ---
 
-/// All 48 real physical printable ASCII keys (`evdev`, unshifted, shifted, XKB unshifted sym, XKB shifted sym).
-/// Every keycode maps to a guaranteed valid printable `DomCode` in Chromium/Brave/Electron/Firefox/Kitty/XWayland
-/// with zero collisions against navigation (`108..111`), media (`113..115`), Super (`125..126`), or `DomCode::NONE`.
-pub const US_KEYS: &[(u32, char, char, &str, &str)] = &[
-    (2, '1', '!', "1", "exclam"),
-    (3, '2', '@', "2", "at"),
-    (4, '3', '#', "3", "numbersign"),
-    (5, '4', '$', "4", "dollar"),
-    (6, '5', '%', "5", "percent"),
-    (7, '6', '^', "6", "asciicircum"),
-    (8, '7', '&', "7", "ampersand"),
-    (9, '8', '*', "8", "asterisk"),
-    (10, '9', '(', "9", "parenleft"),
-    (11, '0', ')', "0", "parenright"),
-    (12, '-', '_', "minus", "underscore"),
-    (13, '=', '+', "equal", "plus"),
-    (16, 'q', 'Q', "q", "Q"),
-    (17, 'w', 'W', "w", "W"),
-    (18, 'e', 'E', "e", "E"),
-    (19, 'r', 'R', "r", "R"),
-    (20, 't', 'T', "t", "T"),
-    (21, 'y', 'Y', "y", "Y"),
-    (22, 'u', 'U', "u", "U"),
-    (23, 'i', 'I', "i", "I"),
-    (24, 'o', 'O', "o", "O"),
-    (25, 'p', 'P', "p", "P"),
-    (26, '[', '{', "bracketleft", "braceleft"),
-    (27, ']', '}', "bracketright", "braceright"),
-    (30, 'a', 'A', "a", "A"),
-    (31, 's', 'S', "s", "S"),
-    (32, 'd', 'D', "d", "D"),
-    (33, 'f', 'F', "f", "F"),
-    (34, 'g', 'G', "g", "G"),
-    (35, 'h', 'H', "h", "H"),
-    (36, 'j', 'J', "j", "J"),
-    (37, 'k', 'K', "k", "K"),
-    (38, 'l', 'L', "l", "L"),
-    (39, ';', ':', "semicolon", "colon"),
-    (40, '\'', '"', "apostrophe", "quotedbl"),
-    (41, '`', '~', "grave", "asciitilde"),
-    (43, '\\', '|', "backslash", "bar"),
-    (44, 'z', 'Z', "z", "Z"),
-    (45, 'x', 'X', "x", "X"),
-    (46, 'c', 'C', "c", "C"),
-    (47, 'v', 'V', "v", "V"),
-    (48, 'b', 'B', "b", "B"),
-    (49, 'n', 'N', "n", "N"),
-    (50, 'm', 'M', "m", "M"),
-    (51, ',', '<', "comma", "less"),
-    (52, '.', '>', "period", "greater"),
-    (53, '/', '?', "slash", "question"),
-    (57, ' ', ' ', "space", "space"),
-];
-
-pub const EV_BACKSPACE: u32 = 14;
-pub const EV_TAB: u32 = 15;
-pub const EV_ENTER: u32 = 28;
-pub const EV_LCTRL: u32 = 29;
-pub const EV_LSHIFT: u32 = 42;
-pub const EV_V: u32 = 47;
-pub const EV_102ND: u32 = 86; // DomCode::INTL_BACKSLASH — safe printable slot for 1 non-ASCII char (e.g. '—')
-pub const EV_LEFT: u32 = 105;
-
-pub const XKB_MOD_SHIFT: u32 = 1 << 0;
-pub const XKB_MOD_CTRL: u32 = 1 << 2;
-
-/// Non-secret expansions at or above this character count use instant clipboard paste; shorter snippets, secrets,
-/// and expansions while a non-text clipboard (e.g. PNG screenshot) is active type directly via safe PC105 US-QWERTY.
+/// Non-secret expansions at or above this character count (or containing chars outside the live keymap)
+/// use instant `Shift+Insert` paste; shorter snippets, secrets, and non-text-clipboard expansions type directly.
 pub const PASTE_MIN_CHARS: usize = 24;
 
 #[inline]
-pub const fn should_use_paste(char_count: usize, is_secret: bool, has_dc: bool, has_nontext_clip: bool) -> bool {
-    !is_secret && has_dc && !has_nontext_clip && char_count >= PASTE_MIN_CHARS
-}
-
-pub fn is_terminal_app_id(app_id: &str) -> bool {
-    let lc = app_id.trim().to_ascii_lowercase();
-    if lc.is_empty() {
-        return false;
-    }
-    if lc.contains("kitty") || lc.contains("term") {
-        return true;
-    }
-    matches!(
-        lc.as_str(),
-        "alacritty"
-            | "foot"
-            | "footclient"
-            | "wezterm"
-            | "org.wezfurlong.wezterm"
-            | "com.mitchellh.ghostty"
-            | "ghostty"
-            | "konsole"
-            | "urxvt"
-            | "st"
-            | "rio"
-            | "contour"
-            | "zutty"
-            | "tilix"
-            | "gatekeeper"
-            | "mw"
-            | "screenshot-ask"
-            | "filepicker"
-            | "study_maintenance"
-    )
-}
-
-#[inline]
-pub fn ascii_to_evdev(ch: char) -> Option<(u32, bool)> {
-    for &(ev, lo, hi, _, _) in US_KEYS {
-        if ch == lo {
-            return Some((ev, false));
-        }
-        if ch == hi {
-            return Some((ev, true));
-        }
-    }
-    None
-}
-
-/// Writes the canonical US-QWERTY keymap (plus optional single Unicode char on `KEY_102ND`) into `dst`.
-pub fn write_us_keymap(dst: &mut [u8], extra_u: Option<char>) -> usize {
-    let mut w = SliceWriter { buf: dst, pos: 0 };
-    let _ = w.write_str(
-        "xkb_keymap {\n  xkb_keycodes \"brev\" {\n    minimum = 8;\n    maximum = 120;\n    <BKSP> = 22;\n    <TAB> = 23;\n    <RTRN> = 36;\n    <LCTL> = 37;\n    <LFSH> = 50;\n    <LEFT> = 113;\n",
-    );
-    for (i, &(ev, _, _, _, _)) in US_KEYS.iter().enumerate() {
-        let _ = writeln!(w, "    <K{i:02}> = {};", ev + 8);
-    }
-    if extra_u.is_some() {
-        let _ = writeln!(w, "    <LSGT> = {};", EV_102ND + 8);
-    }
-    let _ = w.write_str(
-        "  };\n  xkb_types \"brev\" {\n    type \"ONE_LEVEL\" { modifiers = none; map[none] = Level1; };\n    type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; };\n  };\n  xkb_compatibility \"brev\" { };\n  xkb_symbols \"brev\" {\n    key <BKSP> { [ BackSpace ] };\n    key <TAB> { [ Tab ] };\n    key <RTRN> { [ Return ] };\n    key <LCTL> { [ Control_L ] };\n    key <LFSH> { [ Shift_L ] };\n    key <LEFT> { [ Left ] };\n    modifier_map Shift { <LFSH> };\n    modifier_map Control { <LCTL> };\n",
-    );
-    for (i, &(_, _, _, s0, s1)) in US_KEYS.iter().enumerate() {
-        if s0 == s1 {
-            let _ = writeln!(w, "    key <K{i:02}> {{ [ {s0} ] }};");
-        } else {
-            let _ = writeln!(w, "    key <K{i:02}> {{ type = \"TWO_LEVEL\", [ {s0}, {s1} ] }};");
-        }
-    }
-    if let Some(ch) = extra_u {
-        let _ = writeln!(w, "    key <LSGT> {{ [ U{:04X} ] }};", ch as u32);
-    }
-    let _ = w.write_str("  };\n};\n\0");
-    w.pos
-}
-
-/// Writes a Level-1 Unicode keymap reusing the first `uniq.len()` (<= 47) safe printable PC105 `evdev` keycodes.
-pub fn write_unicode_keymap(dst: &mut [u8], uniq: &[char]) -> usize {
-    let mut w = SliceWriter { buf: dst, pos: 0 };
-    let _ = w.write_str(
-        "xkb_keymap {\n  xkb_keycodes \"brev\" {\n    minimum = 8;\n    maximum = 120;\n    <BKSP> = 22;\n    <TAB> = 23;\n    <RTRN> = 36;\n    <LEFT> = 113;\n",
-    );
-    for (i, &(ev, _, _, _, _)) in US_KEYS.iter().take(uniq.len()).enumerate() {
-        let _ = writeln!(w, "    <U{i:02}> = {};", ev + 8);
-    }
-    let _ = w.write_str(
-        "  };\n  xkb_types \"brev\" {\n    type \"ONE_LEVEL\" { modifiers = none; map[none] = Level1; };\n  };\n  xkb_compatibility \"brev\" { };\n  xkb_symbols \"brev\" {\n    key <BKSP> { [ BackSpace ] };\n    key <TAB> { [ Tab ] };\n    key <RTRN> { [ Return ] };\n    key <LEFT> { [ Left ] };\n",
-    );
-    for (i, &ch) in uniq.iter().take(US_KEYS.len()).enumerate() {
-        let _ = writeln!(w, "    key <U{i:02}> {{ [ U{:04X} ] }};", ch as u32);
-    }
-    let _ = w.write_str("  };\n};\n\0");
-    w.pos
+pub const fn should_use_paste(
+    char_count: usize,
+    all_in_keymap: bool,
+    is_secret: bool,
+    has_dc: bool,
+    has_nontext_clip: bool,
+) -> bool {
+    !is_secret && has_dc && !has_nontext_clip && (!all_in_keymap || char_count >= PASTE_MIN_CHARS)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1625,93 +1619,89 @@ pub enum VkbdOp {
     Mods(u32),     // mods_depressed bitmask
 }
 
-/// Pure, testable typing-event planner for the US-QWERTY + optional single non-ASCII keymap.
-pub fn plan_us_ops(backspaces: usize, text: &str, extra_u: Option<char>, cursor_lefts: usize, out: &mut Vec<VkbdOp>) {
-    out.clear();
-    let mut shift_on = false;
-    let set_shift = |want: bool, shift_on: &mut bool, out: &mut Vec<VkbdOp>| {
-        if *shift_on != want {
-            *shift_on = want;
-            if want {
-                out.push(VkbdOp::Key(EV_LSHIFT, 1));
-                out.push(VkbdOp::Mods(XKB_MOD_SHIFT));
-            } else {
-                out.push(VkbdOp::Key(EV_LSHIFT, 0));
-                out.push(VkbdOp::Mods(0));
+fn transition_mods(inv: &KeyMapInv, cur: &mut u32, want: u32, out: &mut Vec<VkbdOp>) {
+    if *cur == want {
+        return;
+    }
+    for (mask, key) in [(inv.shift_mask, inv.shift_key), (inv.level3_mask, inv.level3_key)] {
+        if mask != 0 && key != 0 {
+            let had = (*cur & mask) != 0;
+            let need = (want & mask) != 0;
+            if had && !need {
+                out.push(VkbdOp::Key(key, 0));
+            } else if !had && need {
+                out.push(VkbdOp::Key(key, 1));
             }
         }
-    };
+    }
+    *cur = want;
+    out.push(VkbdOp::Mods(want));
+}
+
+/// Pure, layout-agnostic typing planner driven directly by the live `KeyMapInv` (native `gb` or any XKB layout).
+pub fn plan_type_ops(
+    inv: &KeyMapInv,
+    backspaces: usize,
+    text: &str,
+    cursor_lefts: usize,
+    out: &mut Vec<VkbdOp>,
+) {
+    out.clear();
+    let mut mods = 0u32;
     for _ in 0..backspaces {
-        out.push(VkbdOp::Key(EV_BACKSPACE, 1));
-        out.push(VkbdOp::Key(EV_BACKSPACE, 0));
+        out.push(VkbdOp::Key(inv.bksp, 1));
+        out.push(VkbdOp::Key(inv.bksp, 0));
     }
     for ch in text.chars() {
         match ch {
             '\r' => {}
             '\n' => {
-                set_shift(false, &mut shift_on, out);
-                out.push(VkbdOp::Key(EV_ENTER, 1));
-                out.push(VkbdOp::Key(EV_ENTER, 0));
+                transition_mods(inv, &mut mods, 0, out);
+                out.push(VkbdOp::Key(inv.ret, 1));
+                out.push(VkbdOp::Key(inv.ret, 0));
             }
             '\t' => {
-                set_shift(false, &mut shift_on, out);
-                out.push(VkbdOp::Key(EV_TAB, 1));
-                out.push(VkbdOp::Key(EV_TAB, 0));
-            }
-            c if Some(c) == extra_u => {
-                set_shift(false, &mut shift_on, out);
-                out.push(VkbdOp::Key(EV_102ND, 1));
-                out.push(VkbdOp::Key(EV_102ND, 0));
+                transition_mods(inv, &mut mods, 0, out);
+                out.push(VkbdOp::Key(inv.tab, 1));
+                out.push(VkbdOp::Key(inv.tab, 0));
             }
             c => {
-                if let Some((ev, need_shift)) = ascii_to_evdev(c) {
-                    set_shift(need_shift, &mut shift_on, out);
+                if let Some(&(ev, need_mods)) = inv.chars.get(&c) {
+                    transition_mods(inv, &mut mods, need_mods, out);
                     out.push(VkbdOp::Key(ev, 1));
                     out.push(VkbdOp::Key(ev, 0));
                 }
             }
         }
     }
-    set_shift(false, &mut shift_on, out);
+    transition_mods(inv, &mut mods, 0, out);
     for _ in 0..cursor_lefts {
-        out.push(VkbdOp::Key(EV_LEFT, 1));
-        out.push(VkbdOp::Key(EV_LEFT, 0));
+        out.push(VkbdOp::Key(inv.left, 1));
+        out.push(VkbdOp::Key(inv.left, 0));
     }
 }
 
-pub fn plan_paste_ops(backspaces: usize, is_terminal: bool, out: &mut Vec<VkbdOp>) {
+/// Universal `Shift+Insert` paste chord: pastes CLIPBOARD in browsers/GUI and PRIMARY in Kitty/terminals.
+pub fn plan_paste_ops(inv: &KeyMapInv, backspaces: usize, out: &mut Vec<VkbdOp>) {
     out.clear();
     for _ in 0..backspaces {
-        out.push(VkbdOp::Key(EV_BACKSPACE, 1));
-        out.push(VkbdOp::Key(EV_BACKSPACE, 0));
+        out.push(VkbdOp::Key(inv.bksp, 1));
+        out.push(VkbdOp::Key(inv.bksp, 0));
     }
-    if is_terminal {
-        out.push(VkbdOp::Key(EV_LCTRL, 1));
-        out.push(VkbdOp::Key(EV_LSHIFT, 1));
-        out.push(VkbdOp::Mods(XKB_MOD_CTRL | XKB_MOD_SHIFT));
-        out.push(VkbdOp::Key(EV_V, 1));
-        out.push(VkbdOp::Key(EV_V, 0));
-        out.push(VkbdOp::Key(EV_LSHIFT, 0));
-        out.push(VkbdOp::Key(EV_LCTRL, 0));
-        out.push(VkbdOp::Mods(0));
-    } else {
-        out.push(VkbdOp::Key(EV_LCTRL, 1));
-        out.push(VkbdOp::Mods(XKB_MOD_CTRL));
-        out.push(VkbdOp::Key(EV_V, 1));
-        out.push(VkbdOp::Key(EV_V, 0));
-        out.push(VkbdOp::Key(EV_LCTRL, 0));
-        out.push(VkbdOp::Mods(0));
-    }
+    let mut mods = 0u32;
+    transition_mods(inv, &mut mods, inv.shift_mask, out);
+    out.push(VkbdOp::Key(inv.ins, 1));
+    out.push(VkbdOp::Key(inv.ins, 0));
+    transition_mods(inv, &mut mods, 0, out);
 }
 
 /// Replays a compiled XKB keymap + `VkbdOp` stream through real `libxkbcommon` (zero-proxy verification helper).
-/// Returns `(typed_utf8, ctrl_chords[(sym, mods)], backspaces, left_arrows, final_mods)`.
+/// Returns `(typed_utf8, shift_insert_count, backspaces, left_arrows, final_mods)`.
 #[cfg(test)]
-#[allow(clippy::type_complexity)]
 pub fn replay_vkbd_through_xkb(
     keymap_nul: &[u8],
     ops: &[VkbdOp],
-) -> Result<(String, Vec<(u32, u32)>, usize, usize, u32), String> {
+) -> Result<(String, usize, usize, usize, u32), String> {
     let ctx = unsafe { xkb_context_new(0) };
     if ctx.is_null() {
         return Err("xkb_context_new failed".into());
@@ -1720,7 +1710,7 @@ pub fn replay_vkbd_through_xkb(
     let km = unsafe { xkb_keymap_new_from_buffer(ctx, keymap_nul.as_ptr() as *const i8, len, 1, 0) };
     if km.is_null() {
         unsafe { xkb_context_unref(ctx) };
-        return Err("xkb_keymap_new_from_buffer rejected generated keymap".into());
+        return Err("xkb_keymap_new_from_buffer rejected keymap".into());
     }
     let st = unsafe { xkb_state_new(km) };
     if st.is_null() {
@@ -1730,8 +1720,9 @@ pub fn replay_vkbd_through_xkb(
         }
         return Err("xkb_state_new failed".into());
     }
+    let shift_mask = ModMasks::from_keymap(km).shift;
     let mut out = String::new();
-    let mut chords = Vec::new();
+    let mut pastes = 0usize;
     let mut bksp = 0usize;
     let mut lefts = 0usize;
     let mut cur_mods = 0u32;
@@ -1748,8 +1739,8 @@ pub fn replay_vkbd_through_xkb(
                     XKB_KEY_LEFT => lefts += 1,
                     XKB_KEY_RETURN => out.push('\n'),
                     XKB_KEY_TAB => out.push('\t'),
-                    0xffe1..=0xffe4 => {}
-                    _ if (cur_mods & XKB_MOD_CTRL) != 0 => chords.push((sym, cur_mods)),
+                    XKB_KEY_INSERT if (cur_mods & shift_mask) != 0 => pastes += 1,
+                    0xfe03 | 0xffe1..=0xffee => {}
                     _ => {
                         let mut raw = [0i8; 16];
                         let n = unsafe { xkb_state_key_get_utf8(st, ev + 8, raw.as_mut_ptr(), raw.len()) };
@@ -1768,36 +1759,33 @@ pub fn replay_vkbd_through_xkb(
         xkb_keymap_unref(km);
         xkb_context_unref(ctx);
     }
-    Ok((out, chords, bksp, lefts, cur_mods))
+    Ok((out, pastes, bksp, lefts, cur_mods))
 }
 
 impl WaylandEngine {
-    // --- Safe Real-PC105 Virtual Keyboard + Instant Clipboard-Paste Injector ---
+    // --- Live-Keymap Virtual Keyboard + Universal Shift+Insert Paste Injector ---
 
-    fn upload_vkbd_keymap(&mut self, km_writer: impl FnOnce(&mut [u8]) -> usize) -> Result<(*mut u8, usize), String> {
-        let map_cap = 8192usize;
-        let mfd = unsafe { br_memfd_create(c"brev-xkb".as_ptr(), map_cap) };
-        if mfd < 0 {
-            return Err("memfd_create failed".into());
+    fn send_vkbd_ops(&mut self, ops: &[VkbdOp]) -> Result<(), String> {
+        let mut uploaded: Option<(*mut u8, usize)> = None;
+        if self.c.vkbd_km_gen != self.c.xkb.keymap_gen {
+            let raw = self.c.xkb.raw_keymap();
+            if raw.is_empty() {
+                return Err("live XKB keymap unavailable".into());
+            }
+            let mfd = unsafe { br_memfd_create(c"brev-xkb".as_ptr(), raw.len()) };
+            if mfd < 0 {
+                return Err("memfd_create failed".into());
+            }
+            let ptr = unsafe { br_mmap_rw_fd(mfd, raw.len()) };
+            if ptr.is_null() {
+                unsafe { br_close(mfd) };
+                return Err("mmap failed".into());
+            }
+            unsafe { ptr::copy_nonoverlapping(raw.as_ptr(), ptr, raw.len()) };
+            self.c.tx.req(self.c.vkbd_id, 0, &[Arg::U(1), Arg::Fd(mfd), Arg::U(raw.len() as u32)]);
+            self.c.vkbd_km_gen = self.c.xkb.keymap_gen;
+            uploaded = Some((ptr, raw.len()));
         }
-        let ptr = unsafe { br_mmap_rw_fd(mfd, map_cap) };
-        if ptr.is_null() {
-            unsafe { br_close(mfd) };
-            return Err("mmap failed".into());
-        }
-        let km_len = km_writer(unsafe { std::slice::from_raw_parts_mut(ptr, map_cap) });
-        self.c.tx.req(self.c.vkbd_id, 0, &[Arg::U(1), Arg::Fd(mfd), Arg::U(km_len as u32)]);
-        Ok((ptr, map_cap))
-    }
-
-    fn send_vkbd_ops(&mut self, us_ascii: bool, km_writer: impl FnOnce(&mut [u8]) -> usize, ops: &[VkbdOp]) -> Result<(), String> {
-        let uploaded = if us_ascii && self.c.vkbd_km_us {
-            None
-        } else {
-            let u = self.upload_vkbd_keymap(km_writer)?;
-            self.c.vkbd_km_us = us_ascii;
-            Some(u)
-        };
 
         let vkbd = self.c.vkbd_id;
         self.c.tx.req(vkbd, 2, &[Arg::U(0), Arg::U(0), Arg::U(0), Arg::U(0)]);
@@ -1815,11 +1803,8 @@ impl WaylandEngine {
             }
         }
         let res = self.roundtrip();
-        if let Some((ptr, map_cap)) = uploaded {
-            unsafe {
-                br_bzero(ptr, map_cap);
-                br_munmap(ptr, map_cap);
-            }
+        if let Some((ptr, len)) = uploaded {
+            unsafe { br_munmap(ptr, len) };
         }
         res
     }
@@ -1827,7 +1812,9 @@ impl WaylandEngine {
     fn wait_clipboard_send(&mut self, sends_before: u64, timeout_ms: u32) {
         let deadline = unsafe { br_monotonic_ms() }.wrapping_add(timeout_ms);
         loop {
-            if self.c.clipboard_sends != sends_before || self.c.own_clipboard.is_none() {
+            if self.c.clipboard_sends != sends_before
+                || (self.c.own_clipboard.is_none() && self.c.own_primary.is_none())
+            {
                 break;
             }
             let now = unsafe { br_monotonic_ms() };
@@ -1852,126 +1839,32 @@ impl WaylandEngine {
         cursor_back_chars: usize,
     ) -> Result<(), String> {
         let prev_clip = self.read_clipboard();
-        self.set_clipboard(text.as_bytes().to_vec());
+        let bytes = text.as_bytes().to_vec();
+        self.set_clipboard(bytes.clone());
+        self.set_primary(Some(bytes));
         let _ = self.roundtrip();
         let sends_before = self.c.clipboard_sends;
 
-        let mut ops = Vec::with_capacity(backspaces * 2 + 12);
-        plan_paste_ops(backspaces, self.c.focused_is_terminal, &mut ops);
-        self.send_vkbd_ops(true, |dst| write_us_keymap(dst, None), &ops)?;
+        let mut ops = Vec::with_capacity(backspaces * 2 + 8);
+        plan_paste_ops(self.c.xkb.inv(), backspaces, &mut ops);
+        self.send_vkbd_ops(&ops)?;
         self.wait_clipboard_send(sends_before, 250);
 
         if cursor_back_chars > 0 {
+            let left = self.c.xkb.inv().left;
             ops.clear();
             for _ in 0..cursor_back_chars {
-                ops.push(VkbdOp::Key(EV_LEFT, 1));
-                ops.push(VkbdOp::Key(EV_LEFT, 0));
+                ops.push(VkbdOp::Key(left, 1));
+                ops.push(VkbdOp::Key(left, 0));
             }
-            self.send_vkbd_ops(true, |dst| write_us_keymap(dst, None), &ops)?;
+            self.send_vkbd_ops(&ops)?;
         }
 
+        self.set_primary(None);
         if let Some(old) = prev_clip {
             self.set_clipboard(old);
         }
         Ok(())
-    }
-
-    fn inject_type(
-        &mut self,
-        mut backspaces: usize,
-        text: &str,
-        mut cursor_back_chars: usize,
-    ) -> Result<(), String> {
-        let mut extra_u: Option<char> = None;
-        let mut multi_unicode = false;
-        for ch in text.chars() {
-            if !matches!(ch, '\n' | '\r' | '\t') && ascii_to_evdev(ch).is_none() {
-                match extra_u {
-                    None => extra_u = Some(ch),
-                    Some(prev) if prev == ch => {}
-                    Some(_) => {
-                        multi_unicode = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if !multi_unicode {
-            let mut ops = Vec::with_capacity(backspaces * 2 + text.len() * 3 + cursor_back_chars * 2);
-            plan_us_ops(backspaces, text, extra_u, cursor_back_chars, &mut ops);
-            return self.send_vkbd_ops(extra_u.is_none(), |dst| write_us_keymap(dst, extra_u), &ops);
-        }
-
-        // Multi-Unicode fallback: chunk into <= 47 unique chars per burst on the same 47 safe PC105 evdev keycodes.
-        let max_u = US_KEYS.len() - 1;
-        let mut iter = text.chars().peekable();
-        let mut chunk = ['\0'; 256];
-        let mut uniq = ['\0'; 48];
-        let mut ops = Vec::with_capacity(600);
-        let mut res = Ok(());
-        while iter.peek().is_some() {
-            let (mut clen, mut ulen) = (0usize, 0usize);
-            while clen < chunk.len()
-                && let Some(&ch) = iter.peek()
-            {
-                let special = matches!(ch, '\n' | '\r' | '\t');
-                if !special && !uniq[..ulen].contains(&ch) {
-                    if ulen >= max_u {
-                        break;
-                    }
-                    uniq[ulen] = ch;
-                    ulen += 1;
-                }
-                chunk[clen] = ch;
-                clen += 1;
-                iter.next();
-            }
-            let lefts = if iter.peek().is_none() {
-                std::mem::take(&mut cursor_back_chars)
-            } else {
-                0
-            };
-            ops.clear();
-            for _ in 0..backspaces {
-                ops.push(VkbdOp::Key(EV_BACKSPACE, 1));
-                ops.push(VkbdOp::Key(EV_BACKSPACE, 0));
-            }
-            for &ch in &chunk[..clen] {
-                match ch {
-                    '\r' => {}
-                    '\n' => {
-                        ops.push(VkbdOp::Key(EV_ENTER, 1));
-                        ops.push(VkbdOp::Key(EV_ENTER, 0));
-                    }
-                    '\t' => {
-                        ops.push(VkbdOp::Key(EV_TAB, 1));
-                        ops.push(VkbdOp::Key(EV_TAB, 0));
-                    }
-                    c => {
-                        if let Some(pos) = uniq[..ulen].iter().position(|&x| x == c) {
-                            let ev = US_KEYS[pos].0;
-                            ops.push(VkbdOp::Key(ev, 1));
-                            ops.push(VkbdOp::Key(ev, 0));
-                        }
-                    }
-                }
-            }
-            for _ in 0..lefts {
-                ops.push(VkbdOp::Key(EV_LEFT, 1));
-                ops.push(VkbdOp::Key(EV_LEFT, 0));
-            }
-            if let Err(e) = self.send_vkbd_ops(false, |dst| write_unicode_keymap(dst, &uniq[..ulen]), &ops) {
-                res = Err(e);
-                break;
-            }
-            backspaces = 0;
-        }
-        unsafe {
-            br_bzero(chunk.as_mut_ptr() as *mut u8, std::mem::size_of_val(&chunk));
-            br_bzero(uniq.as_mut_ptr() as *mut u8, std::mem::size_of_val(&uniq));
-        }
-        res
     }
 
     pub fn inject_expansion(
@@ -1999,12 +1892,15 @@ impl WaylandEngine {
             text
         };
         let char_count = full.chars().count();
+        let all_in_keymap = self.c.xkb.inv().can_type_all(full);
         let has_dc = self.c.dc_mgr_id != 0 && self.c.dc_dev_id != 0;
         let has_nontext_clip = self.c.own_clipboard.is_none() && self.c.sel_offer.0 != 0 && self.c.sel_offer.1 == 0;
-        let res = if should_use_paste(char_count, is_secret, has_dc, has_nontext_clip) {
+        let res = if should_use_paste(char_count, all_in_keymap, is_secret, has_dc, has_nontext_clip) {
             self.inject_paste(backspaces, full, cursor_back_chars)
         } else {
-            self.inject_type(backspaces, full, cursor_back_chars)
+            let mut ops = Vec::with_capacity(backspaces * 2 + full.len() * 3 + cursor_back_chars * 2);
+            plan_type_ops(self.c.xkb.inv(), backspaces, full, cursor_back_chars, &mut ops);
+            self.send_vkbd_ops(&ops)
         };
         if !owned.is_empty() {
             unsafe {
@@ -2022,7 +1918,7 @@ impl Drop for WaylandEngine {
         if self.c.vkbd_id != 0 {
             self.c.tx.req(self.c.vkbd_id, 3, &[]);
         }
-        for &(tid, _, _, _) in &self.c.toplevels {
+        for &(tid, _, _) in &self.c.toplevels {
             self.c.tx.req(tid, 7, &[]);
         }
         let _ = self.c.flush();
