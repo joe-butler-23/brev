@@ -1031,7 +1031,6 @@ impl Engine {
                 if self.kbds.iter().any(PhysKbd::any_key_held) {
                     self.pending_popup_expand = Some(idx);
                 } else {
-                    let _ = self.wl.roundtrip();
                     self.fire_entry(idx, 0, "");
                 }
             }
@@ -2143,6 +2142,16 @@ mod tests {
             } else {
                 0
             };
+            if std::env::var_os("BREV_E2E_OVERLAY").is_some() {
+                wl.open_overlay(320, 180).unwrap();
+                let _ = wl.roundtrip();
+                if let Some(buf) = wl.ensure_canvas(320, 180) {
+                    buf.fill(255);
+                }
+                wl.present_canvas().unwrap();
+                let _ = wl.roundtrip();
+                wl.close_overlay();
+            }
             let t0 = Instant::now();
             wl.inject_expansion(bksp, &exp)
                 .unwrap_or_else(|e| panic!("inject_expansion failed on {trig}: {e}"));

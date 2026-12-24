@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn br_write_all(fd: i32, buf: *const u8, len: usize) -> isize;
     fn br_read_pipe_timeout(fd: i32, buf: *mut u8, cap: usize, timeout_ms: i32) -> isize;
     fn br_pipe_cloexec(out_fds: *mut i32) -> i32;
+    fn br_poll_readable(fd: i32, timeout_ms: i32) -> i32;
     fn br_monotonic_ms() -> u32;
     fn br_bzero(ptr: *mut u8, len: usize);
 
@@ -770,6 +771,7 @@ struct WlCore {
     im_id: u32,
     im_pend_active: bool,
     im_active: bool,
+    im_unavail: bool,
     im_serial: u32,
     dc_mgr_id: u32,
     dc_dev_id: u32,
@@ -1033,8 +1035,7 @@ impl WlCore {
                 }
                 6 => {
                     self.im_active = false;
-                    self.im_id = 0;
-                    self.tx.req(oid, 6, &[]);
+                    self.im_unavail = true;
                 }
                 _ => {}
             }
@@ -1310,6 +1311,7 @@ impl WaylandEngine {
                 im_id: 0,
                 im_pend_active: false,
                 im_active: false,
+                im_unavail: false,
                 im_serial: 0,
                 dc_mgr_id: 0,
                 dc_dev_id: 0,
@@ -1345,10 +1347,6 @@ impl WaylandEngine {
             eng.c.vkbd_id = eng.c.alloc_id(ObjKind::VirtualKeyboard);
             eng.c.tx.req(eng.c.vkbd_mgr_id, 0, &[Arg::U(eng.c.seat_id), Arg::U(eng.c.vkbd_id)]);
         }
-        if eng.c.im_mgr_id != 0 && eng.c.seat_id != 0 {
-            eng.c.im_id = eng.c.alloc_id(ObjKind::InputMethod);
-            eng.c.tx.req(eng.c.im_mgr_id, 0, &[Arg::U(eng.c.seat_id), Arg::U(eng.c.im_id)]);
-        }
         if eng.c.lock_mgr_id != 0 {
             eng.c.lock_notif_id = eng.c.alloc_id(ObjKind::LockNotif);
             eng.c.tx.req(eng.c.lock_mgr_id, 1, &[Arg::U(eng.c.lock_notif_id)]);
@@ -1362,6 +1360,9 @@ impl WaylandEngine {
             eng.roundtrip()?;
         }
         eng.c.xkb.ensure_fallback_gb();
+        if eng.c.vkbd_id != 0 {
+            let _ = eng.sync_vkbd_keymap();
+        }
         Ok(eng)
     }
 
@@ -1787,27 +1788,34 @@ pub fn replay_vkbd_through_xkb(keymap_nul: &[u8], ops: &[VkbdOp]) -> Result<(Str
 }
 
 impl WaylandEngine {
-    fn send_vkbd_ops(&mut self, ops: &[VkbdOp]) -> Result<(), String> {
-        let mut uploaded: Option<(*mut u8, usize)> = None;
-        if self.c.vkbd_km_gen != self.c.xkb.keymap_gen {
-            let raw = self.c.xkb.raw_keymap();
-            if raw.is_empty() {
-                return Err("live XKB keymap unavailable".into());
-            }
-            let mfd = unsafe { br_memfd_create(c"brev-xkb".as_ptr(), raw.len()) };
-            if mfd < 0 {
-                return Err("memfd_create failed".into());
-            }
-            let ptr = unsafe { br_mmap_rw_fd(mfd, raw.len()) };
-            if ptr.is_null() {
-                unsafe { br_close(mfd) };
-                return Err("mmap failed".into());
-            }
-            unsafe { ptr::copy_nonoverlapping(raw.as_ptr(), ptr, raw.len()) };
-            self.c.tx.req(self.c.vkbd_id, 0, &[Arg::U(1), Arg::Fd(mfd), Arg::U(raw.len() as u32)]);
-            self.c.vkbd_km_gen = self.c.xkb.keymap_gen;
-            uploaded = Some((ptr, raw.len()));
+    fn sync_vkbd_keymap(&mut self) -> Result<(), String> {
+        if self.c.vkbd_id == 0 || self.c.vkbd_km_gen == self.c.xkb.keymap_gen {
+            return Ok(());
         }
+        let raw = self.c.xkb.raw_keymap();
+        let raw_len = raw.len();
+        if raw_len == 0 {
+            return Err("live XKB keymap unavailable".into());
+        }
+        let mfd = unsafe { br_memfd_create(c"brev-xkb".as_ptr(), raw_len) };
+        if mfd < 0 {
+            return Err("memfd_create failed".into());
+        }
+        let ptr = unsafe { br_mmap_rw_fd(mfd, raw_len) };
+        if ptr.is_null() {
+            unsafe { br_close(mfd) };
+            return Err("mmap failed".into());
+        }
+        unsafe { ptr::copy_nonoverlapping(raw.as_ptr(), ptr, raw_len) };
+        self.c.tx.req(self.c.vkbd_id, 0, &[Arg::U(1), Arg::Fd(mfd), Arg::U(raw_len as u32)]);
+        self.c.vkbd_km_gen = self.c.xkb.keymap_gen;
+        let res = self.roundtrip();
+        unsafe { br_munmap(ptr, raw_len) };
+        res
+    }
+
+    fn send_vkbd_ops(&mut self, ops: &[VkbdOp]) -> Result<(), String> {
+        self.sync_vkbd_keymap()?;
 
         let vkbd = self.c.vkbd_id;
         self.c.tx.req(vkbd, 2, &[Arg::U(0), Arg::U(0), Arg::U(0), Arg::U(0)]);
@@ -1824,17 +1832,15 @@ impl WaylandEngine {
                 }
             }
         }
-        let res = self.roundtrip();
-        if let Some((ptr, len)) = uploaded {
-            unsafe { br_munmap(ptr, len) };
-        }
-        res
+        self.roundtrip()
     }
 
-    /// Commits arbitrary UTF-8 atomically via `zwp_input_method_v2::commit_string` (0 clipboard, 0 keycodes, works
-    /// identically for Kitty, Brave, secrets, and while holding PNG screenshots), falling back to live-`gb` `vkbd`
-    /// only for non-IME surfaces.
+    /// Ephemerally binds `zwp_input_method_v2` for the ~0.3–4 ms of an expansion (zero idle hold, zero conflict with
+    /// `hyprwhspr-rs`, zero clipboard touch), waits event-driven for `activate+done` (handling both inline triggers and
+    /// post-overlay focus return cleanly), and commits arbitrary UTF-8 atomically via `commit_string`, falling back to
+    /// live-`gb` `vkbd` only for non-IME surfaces.
     pub fn inject_expansion(&mut self, backspaces: usize, text: &str) -> Result<(), String> {
+        const IM_WAIT_MS: u32 = 30;
         let _ = self.pump_nonblocking();
         if self.c.session_locked {
             return Ok(());
@@ -1842,27 +1848,72 @@ impl WaylandEngine {
         if self.c.vkbd_id == 0 {
             return Err("Compositor did not bind zwp_virtual_keyboard_v1".into());
         }
-        if self.c.im_id != 0 && self.c.im_active {
-            if backspaces > 0 {
-                let mut ops = Vec::with_capacity(backspaces * 2);
-                plan_type_ops(self.c.xkb.inv(), backspaces, "", &mut ops);
-                self.send_vkbd_ops(&ops)?;
-                let _ = self.pump_nonblocking();
-            }
-            // `libwayland` single-message wire limit is 4096 bytes; chunk on UTF-8 boundaries at <= 3800 bytes.
-            let mut rest = text;
-            while !rest.is_empty() && self.c.im_id != 0 && self.c.im_active {
-                let mut n = rest.len().min(3800);
-                while !rest.is_char_boundary(n) {
-                    n -= 1;
+        if self.c.im_mgr_id != 0 && self.c.seat_id != 0 {
+            let im_id = self.c.alloc_id(ObjKind::InputMethod);
+            self.c.im_id = im_id;
+            self.c.im_pend_active = false;
+            self.c.im_active = false;
+            self.c.im_unavail = false;
+            self.c.im_serial = 0;
+            self.c.tx.req(self.c.im_mgr_id, 0, &[Arg::U(self.c.seat_id), Arg::U(im_id)]);
+            self.roundtrip()?;
+
+            if !self.c.im_active && !self.c.im_unavail {
+                let deadline = unsafe { br_monotonic_ms() }.wrapping_add(IM_WAIT_MS);
+                while !self.c.im_active && !self.c.im_unavail {
+                    let rem = deadline.wrapping_sub(unsafe { br_monotonic_ms() });
+                    if rem == 0 || rem > IM_WAIT_MS {
+                        break;
+                    }
+                    if unsafe { br_poll_readable(self.c.fd, rem as i32) } <= 0 {
+                        break;
+                    }
+                    if self.pump_nonblocking().is_err() {
+                        break;
+                    }
                 }
-                let (chunk, tail) = rest.split_at(n);
-                self.c.tx.req(self.c.im_id, 0, &[Arg::S(chunk)]);
-                self.c.tx.req(self.c.im_id, 3, &[Arg::U(self.c.im_serial)]);
-                self.roundtrip()?;
-                rest = tail;
             }
-            return Ok(());
+
+            if self.c.im_active {
+                if backspaces > 0 {
+                    let mut ops = Vec::with_capacity(backspaces * 2);
+                    plan_type_ops(self.c.xkb.inv(), backspaces, "", &mut ops);
+                    let bksp_res = self.send_vkbd_ops(&ops);
+                    let _ = self.pump_nonblocking();
+                    if let Err(e) = bksp_res {
+                        self.c.tx.req(im_id, 6, &[]);
+                        self.c.im_id = 0;
+                        let _ = self.c.flush();
+                        return Err(e);
+                    }
+                }
+                // `libwayland` single-message wire limit is 4096 bytes; chunk on UTF-8 boundaries at <= 3800 bytes.
+                let mut rest = text;
+                let mut commit_res = Ok(());
+                while !rest.is_empty() && self.c.im_active {
+                    let mut n = rest.len().min(3800);
+                    while !rest.is_char_boundary(n) {
+                        n -= 1;
+                    }
+                    let (chunk, tail) = rest.split_at(n);
+                    self.c.tx.req(im_id, 0, &[Arg::S(chunk)]);
+                    self.c.tx.req(im_id, 3, &[Arg::U(self.c.im_serial)]);
+                    if let Err(e) = self.roundtrip() {
+                        commit_res = Err(e);
+                        break;
+                    }
+                    rest = tail;
+                }
+                self.c.tx.req(im_id, 6, &[]);
+                self.c.im_id = 0;
+                self.c.im_active = false;
+                let _ = self.roundtrip();
+                return commit_res;
+            }
+
+            self.c.tx.req(im_id, 6, &[]);
+            self.c.im_id = 0;
+            let _ = self.c.flush();
         }
         let mut ops = Vec::with_capacity(backspaces * 2 + text.len() * 3);
         plan_type_ops(self.c.xkb.inv(), backspaces, text, &mut ops);
@@ -1873,9 +1924,6 @@ impl WaylandEngine {
 impl Drop for WaylandEngine {
     fn drop(&mut self) {
         self.close_overlay();
-        if self.c.im_id != 0 {
-            self.c.tx.req(self.c.im_id, 6, &[]);
-        }
         if self.c.vkbd_id != 0 {
             self.c.tx.req(self.c.vkbd_id, 3, &[]);
         }
