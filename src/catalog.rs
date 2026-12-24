@@ -58,62 +58,6 @@ impl Drop for ZeroStr {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaseStyle {
-    AsIs,
-    Capitalized,
-    Upper,
-}
-
-impl CaseStyle {
-    pub fn detect(matched: &[char]) -> Self {
-        let mut alphas = matched.iter().copied().filter(|c| c.is_alphabetic());
-        let Some(first) = alphas.next() else {
-            return Self::AsIs;
-        };
-        if !first.is_uppercase() {
-            return Self::AsIs;
-        }
-        let mut has_second = false;
-        let mut all_upper = true;
-        for c in alphas {
-            has_second = true;
-            if !c.is_uppercase() {
-                all_upper = false;
-                break;
-            }
-        }
-        if has_second && all_upper {
-            Self::Upper
-        } else {
-            Self::Capitalized
-        }
-    }
-
-    pub fn apply(self, s: &str) -> ZeroStr {
-        match self {
-            Self::AsIs => ZeroStr::new(s.to_owned()),
-            Self::Upper => ZeroStr::new(s.to_uppercase()),
-            Self::Capitalized => {
-                let mut out = String::with_capacity(s.len() + 4);
-                let mut chars = s.chars();
-                if let Some(f) = chars.next() {
-                    for uc in f.to_uppercase() {
-                        out.push(uc);
-                    }
-                    out.push_str(chars.as_str());
-                }
-                ZeroStr::new(out)
-            }
-        }
-    }
-}
-
-pub struct ExpandedSnippet {
-    pub text: ZeroStr,
-    pub cursor_back_chars: usize,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Span {
     pub off: u32,
@@ -122,9 +66,6 @@ pub struct Span {
 
 pub const ENTRY_USER: u8 = 1 << 0;
 pub const ENTRY_SECRET: u8 = 1 << 1;
-pub const ENTRY_LEFT_WORD: u8 = 1 << 2;
-pub const ENTRY_RIGHT_WORD: u8 = 1 << 3;
-pub const ENTRY_PROPAGATE_CASE: u8 = 1 << 4;
 
 /// Flat `Copy` catalog row (`0` heap pointers; secrets hold `0` replacement bytes in `arena` at rest).
 #[derive(Clone, Copy, Debug)]
@@ -151,18 +92,6 @@ impl Entry {
     #[inline]
     pub fn is_secret(self) -> bool {
         (self.flags & ENTRY_SECRET) != 0
-    }
-    #[inline]
-    pub fn left_word(self) -> bool {
-        (self.flags & ENTRY_LEFT_WORD) != 0
-    }
-    #[inline]
-    pub fn right_word(self) -> bool {
-        (self.flags & ENTRY_RIGHT_WORD) != 0
-    }
-    #[inline]
-    pub fn propagate_case(self) -> bool {
-        (self.flags & ENTRY_PROPAGATE_CASE) != 0
     }
 }
 
@@ -353,10 +282,7 @@ impl Catalog {
             };
 
             let flags = (if rec.editable && !is_secret { ENTRY_USER } else { 0 })
-                | (if is_secret { ENTRY_SECRET } else { 0 })
-                | (if rec.left_word || rec.word { ENTRY_LEFT_WORD } else { 0 })
-                | (if rec.right_word || rec.word { ENTRY_RIGHT_WORD } else { 0 })
-                | (if rec.propagate_case { ENTRY_PROPAGATE_CASE } else { 0 });
+                | (if is_secret { ENTRY_SECRET } else { 0 });
 
             cat.entries.push(Entry {
                 id: id_sp,
@@ -376,49 +302,27 @@ impl Catalog {
         cat
     }
 
-    pub fn expand_ephemeral(&self, e: &Entry, case_style: CaseStyle) -> ExpandedSnippet {
-        let mut cur = if e.is_secret() {
+    pub fn expand_ephemeral(&self, e: &Entry) -> ZeroStr {
+        let cur = if e.is_secret() {
             let Some(path) = self.secret_files.get(e.secret_file as usize) else {
-                return ExpandedSnippet {
-                    text: ZeroStr::new(String::new()),
-                    cursor_back_chars: 0,
-                };
+                return ZeroStr::new(String::new());
             };
             let raw = ZeroStr::new(fs::read_to_string(path).unwrap_or_default());
-            let mut found = ZeroStr::new(String::new());
-            if let Ok(mut ms) = parse_matches_doc(&raw, false, false)
+            if let Ok(mut ms) = parse_matches_doc(&raw, false)
                 && let Some(m) = ms.get_mut(e.secret_ordinal as usize)
             {
-                found = ZeroStr::new(m.replace.take_string());
+                ZeroStr::new(m.replace.take_string())
+            } else {
+                ZeroStr::new(String::new())
             }
-            found
         } else {
             ZeroStr::new(self.str(e.body).to_owned())
         };
 
         if let Some(inlined) = expand_inline_dates(&cur) {
-            cur = ZeroStr::new(inlined);
-        }
-
-        if e.propagate_case() && case_style != CaseStyle::AsIs {
-            cur = case_style.apply(&cur);
-        }
-
-        let mut cursor_back_chars = 0usize;
-        if !e.is_secret()
-            && let Some(idx) = cur.find("$|$")
-        {
-            let after = &cur[idx + 3..];
-            cursor_back_chars = after.chars().count();
-            let mut stripped = String::with_capacity(cur.len() - 3);
-            stripped.push_str(&cur[..idx]);
-            stripped.push_str(after);
-            cur = ZeroStr::new(stripped);
-        }
-
-        ExpandedSnippet {
-            text: cur,
-            cursor_back_chars,
+            ZeroStr::new(inlined)
+        } else {
+            cur
         }
     }
 }
@@ -434,17 +338,7 @@ pub fn collapse_ws(s: &str) -> String {
     out
 }
 
-pub fn match_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("BREV_YAML_DIR") {
-        return PathBuf::from(d);
-    }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".config/brev")
-}
-
-// --- Full YAML 1.2 + RFC 8259 Surrogate-Compatible Zeroizing Streaming Loader (`saphyr-parser`) ---
+// --- Zeroizing Streaming YAML 1.2 + JSON Loader (`saphyr-parser`) ---
 
 const MAX_DEPTH: usize = 24;
 
@@ -454,12 +348,8 @@ pub struct ParsedMatch {
     pub tags: Vec<String>,
     pub replace: ZeroStr,
     pub has_replace: bool,
-    pub left_word: bool,
-    pub right_word: bool,
-    pub propagate_case: bool,
 }
 
-/// Pre-folds RFC 8259 JSON UTF-16 surrogate pairs (`\uD83D\uDE00`, emitted by `jq`) into YAML 1.2 `\U0001F600`.
 fn normalize_json_surrogates(raw: &str) -> Option<ZeroStr> {
     if !raw.contains("\\uD") && !raw.contains("\\ud") {
         return None;
@@ -531,10 +421,7 @@ fn next_node<'a>(
                     match it.peek() {
                         None => return Err("Unexpected EOF in YAML sequence".into()),
                         Some(Err(_)) => {
-                            if let Some(Err(err)) = it.next() {
-                                return Err(err.to_string());
-                            }
-                            return Err("YAML parse error".into());
+                            return Err(it.next().unwrap().unwrap_err().to_string());
                         }
                         Some(Ok((Event::SequenceEnd, _))) => {
                             let _ = it.next();
@@ -557,10 +444,7 @@ fn next_node<'a>(
                     match it.peek() {
                         None => return Err("Unexpected EOF in YAML mapping".into()),
                         Some(Err(_)) => {
-                            if let Some(Err(err)) = it.next() {
-                                return Err(err.to_string());
-                            }
-                            return Err("YAML parse error".into());
+                            return Err(it.next().unwrap().unwrap_err().to_string());
                         }
                         Some(Ok((Event::MappingEnd, _))) => {
                             let _ = it.next();
@@ -592,7 +476,6 @@ fn next_node<'a>(
     Ok(None)
 }
 
-/// Parses a single YAML 1.2 or JSON document (RFC 8259 surrogate-compatible) into a `YNode`.
 pub fn parse_yaml_node(raw: &str) -> Result<Option<YNode>, String> {
     if raw.trim().is_empty() {
         return Ok(None);
@@ -603,68 +486,34 @@ pub fn parse_yaml_node(raw: &str) -> Result<Option<YNode>, String> {
     next_node(&mut parser, false, false, 0)
 }
 
-#[inline]
-pub fn parse_bool(s: &str) -> bool {
-    matches!(s.trim(), "true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "1")
-}
-
-pub fn parse_matches_doc(raw: &str, skip_replace: bool, strict: bool) -> Result<Vec<ParsedMatch>, String> {
+pub fn parse_matches_doc(raw: &str, skip_replace: bool) -> Result<Vec<ParsedMatch>, String> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
     let folded = normalize_json_surrogates(raw);
     let src: &str = folded.as_deref().unwrap_or(raw);
     let mut parser = Parser::new_from_str(src).peekable();
-
     let mut out = Vec::new();
-    let mut found_matches_key = false;
 
     while let Some(doc) = next_node(&mut parser, skip_replace, false, 0)? {
-        let YNode::Map(top) = doc else {
-            if strict {
-                return Err("Expected top-level YAML/JSON mapping with 'matches:'".into());
-            }
-            continue;
-        };
-
-        let mut match_seqs: Vec<Vec<YNode>> = Vec::new();
-
+        let YNode::Map(top) = doc else { continue };
         for (k, v) in top {
-            match (&*k, v) {
-                ("matches", YNode::Seq(ms)) => {
-                    found_matches_key = true;
-                    match_seqs.push(ms);
-                }
-                ("matches", _) if strict => return Err("'matches' must be a list".into()),
-                _ => {}
+            if &*k != "matches" {
+                continue;
             }
-        }
-
-        for ms in match_seqs {
+            let YNode::Seq(ms) = v else { continue };
             for item in ms {
-                let YNode::Map(mp) = item else {
-                    if strict {
-                        return Err("Each match entry must be a mapping".into());
-                    }
-                    continue;
-                };
+                let YNode::Map(mp) = item else { continue };
                 let mut pm = ParsedMatch {
                     triggers: Vec::new(),
                     label: None,
                     tags: Vec::new(),
                     replace: ZeroStr::new(String::new()),
                     has_replace: false,
-                    left_word: false,
-                    right_word: false,
-                    propagate_case: false,
                 };
                 for (mk, mv) in mp {
                     match (&*mk, mv) {
-                        ("trigger", YNode::Str(mut s)) => {
-                            if !s.is_empty() {
-                                pm.triggers.push(s.take_string());
-                            }
-                        }
+                        ("trigger", YNode::Str(mut s)) if !s.is_empty() => pm.triggers.push(s.take_string()),
                         ("triggers", YNode::Seq(ts)) => {
                             for tv in ts {
                                 if let YNode::Str(mut s) = tv
@@ -690,23 +539,12 @@ pub fn parse_matches_doc(raw: &str, skip_replace: bool, strict: bool) -> Result<
                             pm.has_replace = true;
                             pm.replace = s;
                         }
-                        ("word", YNode::Str(s)) if parse_bool(&s) => {
-                            pm.left_word = true;
-                            pm.right_word = true;
-                        }
-                        ("left_word", YNode::Str(s)) if parse_bool(&s) => pm.left_word = true,
-                        ("right_word", YNode::Str(s)) if parse_bool(&s) => pm.right_word = true,
-                        ("propagate_case", YNode::Str(s)) if parse_bool(&s) => pm.propagate_case = true,
                         _ => {}
                     }
                 }
                 out.push(pm);
             }
         }
-    }
-
-    if strict && !found_matches_key {
-        return Err("Missing 'matches:' key in YAML file".into());
     }
     Ok(out)
 }
@@ -727,8 +565,6 @@ pub fn json_escape(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Parses comma/whitespace-separated triggers from the UI input box.
-/// When `auto_cap` is true (new prompt), `:lower` automatically gets a `:Lower` sibling if not already present.
 pub fn parse_triggers_input(
     raw_trig: &str,
     existing: &HashSet<&str>,

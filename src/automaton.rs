@@ -1,4 +1,4 @@
-use crate::catalog::{CaseStyle, Catalog};
+use crate::catalog::Catalog;
 use crate::wayland::{
     KeyPress, XKB_KEY_BACKSPACE, XKB_KEY_DELETE, XKB_KEY_DOWN, XKB_KEY_END, XKB_KEY_ESCAPE, XKB_KEY_HOME,
     XKB_KEY_KP_ENTER, XKB_KEY_LEFT, XKB_KEY_PAGE_DOWN, XKB_KEY_PAGE_UP, XKB_KEY_RETURN, XKB_KEY_RIGHT,
@@ -13,13 +13,12 @@ const TAIL_CAP: usize = 32;
 pub struct FireAction {
     pub entry_idx: usize,
     pub backspaces: usize,
-    pub case_style: CaseStyle,
     tail: [u8; TAIL_CAP],
     tail_len: u8,
 }
 
 impl FireAction {
-    pub fn from_tail(entry_idx: usize, backspaces: usize, case_style: CaseStyle, tail_chars: &[char]) -> Option<Self> {
+    pub fn from_tail(entry_idx: usize, backspaces: usize, tail_chars: &[char]) -> Option<Self> {
         let mut tail = [0u8; TAIL_CAP];
         let mut len = 0usize;
         for &c in tail_chars {
@@ -31,13 +30,7 @@ impl FireAction {
             tail[len..len + enc.len()].copy_from_slice(enc);
             len += enc.len();
         }
-        Some(Self {
-            entry_idx,
-            backspaces,
-            case_style,
-            tail,
-            tail_len: len as u8,
-        })
+        Some(Self { entry_idx, backspaces, tail, tail_len: len as u8 })
     }
 
     #[inline]
@@ -49,23 +42,11 @@ impl FireAction {
 pub type CommitFire = FireAction;
 
 #[derive(Clone, Copy)]
-pub struct TriggerSpec<'a> {
-    pub trig: &'a str,
-    pub entry_idx: usize,
-    pub left_word: bool,
-    pub right_word: bool,
-    pub propagate_case: bool,
-}
-
-#[derive(Clone, Copy)]
 struct CompiledRule {
     char_off: u32,
     char_len: u16,
     entry_idx: u32,
-    last_fc: char,
-    left_word: bool,
-    right_word: bool,
-    propagate_case: bool,
+    last_ch: char,
 }
 
 #[derive(Clone, Copy)]
@@ -74,124 +55,84 @@ enum StreamPhase {
     Staged(FireAction),
 }
 
-/// Default 22 word-boundary separators.
-#[inline]
-pub fn is_word_sep(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            ',' | ';' | ':' | '.' | '?' | '!' | '(' | ')' | '{' | '}' | '[' | ']' | '<' | '>' | '\'' | '"'
-        )
-}
-
 #[inline]
 fn fold_key_char(ch: char) -> char {
     ch.to_lowercase().next().unwrap_or(ch)
 }
 
 #[inline]
-fn bloom_bit(fc: char) -> u64 {
-    1u64 << ((fc as u32).wrapping_mul(0x9E37_79B1) >> 26)
+fn bloom_bit(ch: char) -> u64 {
+    1u64 << ((ch as u32).wrapping_mul(0x9E37_79B1) >> 26)
 }
 
-/// Flat-Arena Zero-Trie Rolling Suffix Matcher (`Impl == Spec`, `0` heap allocations per keystroke)
-/// + Total Key-Quiescence Stager.
+/// Flat-Arena Rolling Suffix Matcher (`0` heap allocations/keystroke) + Total Key-Quiescence Stager.
 #[derive(Clone)]
 pub struct RollingMatcher {
     rules: Vec<CompiledRule>,
     rule_chars: Vec<char>,
-    max_scan_len: usize,
+    max_len: usize,
     any_char_bloom: u64,
     had_shadow: bool,
 
     buf: [char; RING_CAP],
     len: usize,
-    before_first_is_sep: bool,
-    overflowed: bool,
     last_key_ms: Option<u32>,
     phase: StreamPhase,
 }
 
 impl RollingMatcher {
     pub fn compile_catalog(cat: &Catalog) -> Self {
-        let mut specs = Vec::with_capacity(cat.trigs.len());
+        let mut pairs = Vec::with_capacity(cat.trigs.len());
         for (idx, e) in cat.entries.iter().enumerate() {
             for &sp in cat.entry_trigs(e) {
-                specs.push(TriggerSpec {
-                    trig: cat.str(sp),
-                    entry_idx: idx,
-                    left_word: e.left_word(),
-                    right_word: e.right_word(),
-                    propagate_case: e.propagate_case(),
-                });
+                pairs.push((cat.str(sp), idx));
             }
         }
-        Self::compile_specs(&specs)
+        Self::compile_slice(&pairs)
     }
 
-    #[cfg(test)]
     pub fn compile_slice(triggers: &[(&str, usize)]) -> Self {
-        let specs: Vec<TriggerSpec<'_>> = triggers
-            .iter()
-            .map(|&(trig, entry_idx)| TriggerSpec {
-                trig,
-                entry_idx,
-                left_word: false,
-                right_word: false,
-                propagate_case: false,
-            })
-            .collect();
-        Self::compile_specs(&specs)
-    }
-
-    pub fn compile_specs(specs: &[TriggerSpec<'_>]) -> Self {
-        let mut rules = Vec::with_capacity(specs.len());
+        let mut rules = Vec::with_capacity(triggers.len());
         let mut rule_chars = Vec::new();
-        let mut max_scan_len = 0usize;
+        let mut max_len = 0usize;
         let mut any_char_bloom = 0u64;
 
-        for sp in specs {
-            if sp.trig.is_empty() {
+        for &(trig, entry_idx) in triggers {
+            if trig.is_empty() {
                 continue;
             }
             let off = rule_chars.len() as u32;
             let mut clen = 0usize;
-            let mut last_fc = '\0';
-            for ch in sp.trig.chars() {
+            let mut last_ch = '\0';
+            for ch in trig.chars() {
                 if clen >= RING_CAP - 2 {
                     break;
                 }
-                let fc = fold_key_char(ch);
-                any_char_bloom |= bloom_bit(fc);
-                last_fc = fc;
+                any_char_bloom |= bloom_bit(ch);
+                last_ch = ch;
                 rule_chars.push(ch);
                 clen += 1;
             }
             if clen == 0 {
                 continue;
             }
-            max_scan_len = max_scan_len.max(clen + usize::from(sp.right_word));
+            max_len = max_len.max(clen);
             rules.push(CompiledRule {
                 char_off: off,
                 char_len: clen as u16,
-                entry_idx: sp.entry_idx as u32,
-                last_fc,
-                left_word: sp.left_word,
-                right_word: sp.right_word,
-                propagate_case: sp.propagate_case,
+                entry_idx: entry_idx as u32,
+                last_ch,
             });
         }
 
         Self {
             rules,
             rule_chars,
-            max_scan_len,
+            max_len,
             any_char_bloom,
             had_shadow: false,
             buf: ['\0'; RING_CAP],
             len: 0,
-            before_first_is_sep: true,
-            overflowed: false,
             last_key_ms: None,
             phase: StreamPhase::Tracking,
         }
@@ -200,8 +141,6 @@ impl RollingMatcher {
     #[inline]
     pub fn reset(&mut self) {
         self.len = 0;
-        self.before_first_is_sep = true;
-        self.overflowed = false;
         self.had_shadow = false;
         self.last_key_ms = None;
         self.phase = StreamPhase::Tracking;
@@ -211,34 +150,7 @@ impl RollingMatcher {
     pub fn backspace(&mut self) {
         if self.len > 0 {
             self.len -= 1;
-            if self.len == 0 && self.overflowed {
-                self.before_first_is_sep = false;
-            }
-            // Conservative: re-enable deferred check on next delimiter after an edit.
             self.had_shadow = true;
-        } else {
-            self.before_first_is_sep = !self.overflowed;
-        }
-    }
-
-    #[inline]
-    fn left_ok(&self, start: usize) -> bool {
-        if start == 0 {
-            self.before_first_is_sep
-        } else {
-            is_word_sep(self.buf[start - 1])
-        }
-    }
-
-    #[inline]
-    fn slice_eq_rule(&self, r: &CompiledRule, slice: &[char], plen: usize) -> bool {
-        let r_slice = &self.rule_chars[r.char_off as usize..r.char_off as usize + plen];
-        if slice == r_slice {
-            true
-        } else if r.propagate_case {
-            slice.iter().zip(r_slice).all(|(&a, &b)| fold_key_char(a) == fold_key_char(b))
-        } else {
-            false
         }
     }
 
@@ -246,14 +158,13 @@ impl RollingMatcher {
     fn min_extensible_start_at(&self, end: usize) -> Option<usize> {
         let mut min_st: Option<usize> = None;
         for r in &self.rules {
-            let rlen = r.char_len as usize;
-            let max_p = if r.right_word { rlen } else { rlen.saturating_sub(1) };
+            let max_p = (r.char_len as usize).saturating_sub(1);
             for plen in (1..=max_p.min(end)).rev() {
                 let st = end - plen;
                 if min_st.is_some_and(|m| st >= m) {
                     continue;
                 }
-                if (!r.left_word || self.left_ok(st)) && self.slice_eq_rule(r, &self.buf[st..end], plen) {
+                if self.buf[st..end] == self.rule_chars[r.char_off as usize..r.char_off as usize + plen] {
                     min_st = Some(st);
                     break;
                 }
@@ -263,25 +174,20 @@ impl RollingMatcher {
     }
 
     #[inline]
-    fn best_non_rw_at(&self, end: usize) -> Option<(usize, usize, CaseStyle)> {
-        let last_fc = fold_key_char(self.buf[end - 1]);
-        let mut best: Option<(usize, usize, CaseStyle)> = None;
+    fn best_match_at(&self, end: usize) -> Option<(usize, usize)> {
+        let last_ch = self.buf[end - 1];
+        let mut best: Option<(usize, usize)> = None;
         for r in &self.rules {
-            if r.right_word || r.last_fc != last_fc {
-                continue;
-            }
             let rlen = r.char_len as usize;
-            if end < rlen {
+            if r.last_ch != last_ch || end < rlen {
                 continue;
             }
             let st = end - rlen;
-            if best.is_some_and(|(bs, _, _)| st >= bs) {
+            if best.is_some_and(|(bs, _)| st >= bs) {
                 continue;
             }
-            let slice = &self.buf[st..end];
-            if (!r.left_word || self.left_ok(st)) && self.slice_eq_rule(r, slice, rlen) {
-                let cs = if r.propagate_case { CaseStyle::detect(slice) } else { CaseStyle::AsIs };
-                best = Some((st, r.entry_idx as usize, cs));
+            if self.buf[st..end] == self.rule_chars[r.char_off as usize..r.char_off as usize + rlen] {
+                best = Some((st, r.entry_idx as usize));
             }
         }
         best
@@ -303,99 +209,53 @@ impl RollingMatcher {
                 && now.wrapping_sub(prev) > IDLE_RESET_MS
             {
                 self.len = 0;
-                self.before_first_is_sep = true;
-                self.overflowed = false;
                 self.had_shadow = false;
             }
             self.last_key_ms = Some(now);
         }
 
-        if self.max_scan_len == 0 {
+        if self.max_len == 0 {
             return None;
         }
 
         if self.len == RING_CAP {
-            let dropped = self.buf[0];
             self.buf.copy_within(1..RING_CAP, 0);
             self.len = RING_CAP - 1;
-            self.before_first_is_sep = is_word_sep(dropped);
-            self.overflowed = true;
         }
         self.buf[self.len] = ch;
         self.len += 1;
 
-        let fc = fold_key_char(ch);
-        let sep_now = is_word_sep(ch);
-        if (self.any_char_bloom & bloom_bit(fc)) == 0 && !sep_now && !self.had_shadow {
+        if (self.any_char_bloom & bloom_bit(ch)) == 0 && !self.had_shadow {
             return None;
         }
 
         let n = self.len;
-        let prev_fc = if n >= 2 { fold_key_char(self.buf[n - 2]) } else { '\0' };
-        let mut best: Option<(usize, usize, CaseStyle, bool)> = None;
-
-        for r in &self.rules {
-            let rlen = r.char_len as usize;
-            if r.right_word {
-                if sep_now && n > rlen && r.last_fc == prev_fc {
-                    let st = n - 1 - rlen;
-                    if best.is_none_or(|(bs, _, _, _)| st < bs)
-                        && (!r.left_word || self.left_ok(st))
-                        && self.slice_eq_rule(r, &self.buf[st..n - 1], rlen)
-                    {
-                        let cs = if r.propagate_case {
-                            CaseStyle::detect(&self.buf[st..n - 1])
-                        } else {
-                            CaseStyle::AsIs
-                        };
-                        best = Some((st, r.entry_idx as usize, cs, true));
-                    }
-                }
-            } else if n >= rlen && r.last_fc == fc {
-                let st = n - rlen;
-                if best.is_none_or(|(bs, _, _, brw)| st < bs || (st == bs && brw))
-                    && (!r.left_word || self.left_ok(st))
-                    && self.slice_eq_rule(r, &self.buf[st..n], rlen)
-                {
-                    let cs = if r.propagate_case {
-                        CaseStyle::detect(&self.buf[st..n])
-                    } else {
-                        CaseStyle::AsIs
-                    };
-                    best = Some((st, r.entry_idx as usize, cs, false));
-                }
-            }
-        }
-
-        let min_ext = if best.is_some() || self.had_shadow || sep_now {
+        let best = self.best_match_at(n);
+        let min_ext = if best.is_some() || self.had_shadow {
             self.min_extensible_start_at(n)
         } else {
             None
         };
 
-        if let Some((b_start, b_entry, b_case, b_rw)) = best {
+        if let Some((b_start, b_entry)) = best {
             if !min_ext.is_some_and(|ms| ms <= b_start) {
-                let tail_slice: &[char] = if b_rw { &self.buf[n - 1..n] } else { &[] };
-                let act = FireAction::from_tail(b_entry, n - b_start, b_case, tail_slice);
+                let act = FireAction::from_tail(b_entry, n - b_start, &[]);
                 self.reset();
                 return act;
             }
             self.had_shadow = true;
         }
 
-        if self.had_shadow || sep_now {
-            let floor = n.saturating_sub(self.max_scan_len + 1).max(1);
+        if self.had_shadow {
+            let floor = n.saturating_sub(self.max_len + 1).max(1);
             let mut keep_shadow = best.is_some();
             for end_pos in (floor..n).rev() {
-                if !is_word_sep(self.buf[end_pos]) {
-                    continue;
-                }
-                if let Some((cst, cidx, ccs)) = self.best_non_rw_at(end_pos) {
+                if let Some((cst, cidx)) = self.best_match_at(end_pos) {
                     let shadowed_all = (end_pos..n)
                         .all(|k| self.min_extensible_start_at(k).is_some_and(|ms| ms <= cst));
                     if shadowed_all {
                         if !min_ext.is_some_and(|ms| ms <= cst) {
-                            let act = FireAction::from_tail(cidx, n - cst, ccs, &self.buf[end_pos..n]);
+                            let act = FireAction::from_tail(cidx, n - cst, &self.buf[end_pos..n]);
                             self.reset();
                             return act;
                         }

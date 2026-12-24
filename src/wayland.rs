@@ -199,7 +199,6 @@ pub struct KeyMapInv {
     pub bksp: u32,
     pub tab: u32,
     pub ret: u32,
-    pub left: u32,
     pub ctrl_key: u32,
     pub ctrl_mask: u32,
     pub shift_key: u32,
@@ -240,7 +239,6 @@ impl KeyMapInv {
                         XKB_KEY_BACKSPACE if inv.bksp == 0 => inv.bksp = ev,
                         XKB_KEY_TAB if inv.tab == 0 => inv.tab = ev,
                         XKB_KEY_RETURN if inv.ret == 0 => inv.ret = ev,
-                        XKB_KEY_LEFT if inv.left == 0 => inv.left = ev,
                         XKB_KEY_CONTROL_L if inv.ctrl_key == 0 => inv.ctrl_key = ev,
                         XKB_KEY_SHIFT_L if inv.shift_key == 0 => inv.shift_key = ev,
                         XKB_KEY_ISO_LEVEL3_SHIFT if inv.level3_key == 0 => inv.level3_key = ev,
@@ -713,7 +711,6 @@ pub enum WlEvent {
     Leave,
     SessionLocked,
     FocusChanged,
-    ClipboardCancelled,
 }
 
 const MIME_UTF8_CHARSET: u8 = 1;
@@ -1170,7 +1167,6 @@ impl WlCore {
             {
                 self.own_clipboard = None;
                 self.tx.req(oid, 1, &[]);
-                self.events.push_back(WlEvent::ClipboardCancelled);
             }
         }
     }
@@ -1285,10 +1281,6 @@ impl WaylandEngine {
     #[inline]
     pub fn overlay_configured(&self) -> bool {
         self.c.overlay.as_ref().is_some_and(|o| o.configured)
-    }
-    #[inline]
-    pub fn owns_clipboard(&self) -> bool {
-        self.c.own_clipboard.is_some()
     }
     #[inline]
     pub fn pop_event(&mut self) -> Option<WlEvent> {
@@ -1605,14 +1597,8 @@ fn transition_mods(inv: &KeyMapInv, cur: &mut u32, want: u32, out: &mut Vec<Vkbd
     out.push(VkbdOp::Mods(want));
 }
 
-/// Pure, layout-agnostic typing planner driven directly by the live `KeyMapInv` (native `gb` or any XKB layout).
-pub fn plan_type_ops(
-    inv: &KeyMapInv,
-    backspaces: usize,
-    text: &str,
-    cursor_lefts: usize,
-    out: &mut Vec<VkbdOp>,
-) {
+/// Pure, layout-agnostic typing planner driven directly by the live `KeyMapInv` (native `gb`).
+pub fn plan_type_ops(inv: &KeyMapInv, backspaces: usize, text: &str, out: &mut Vec<VkbdOp>) {
     out.clear();
     let mut mods = 0u32;
     for _ in 0..backspaces {
@@ -1642,10 +1628,6 @@ pub fn plan_type_ops(
         }
     }
     transition_mods(inv, &mut mods, 0, out);
-    for _ in 0..cursor_lefts {
-        out.push(VkbdOp::Key(inv.left, 1));
-        out.push(VkbdOp::Key(inv.left, 0));
-    }
 }
 
 /// Universal `Ctrl+Shift+V` clipboard paste chord: pastes plain-text CLIPBOARD in both Kitty/terminals and Brave/Chromium/GUI.
@@ -1828,12 +1810,7 @@ impl WaylandEngine {
         }
     }
 
-    fn inject_paste(
-        &mut self,
-        backspaces: usize,
-        text: &str,
-        cursor_back_chars: usize,
-    ) -> Result<(), String> {
+    fn inject_paste(&mut self, backspaces: usize, text: &str) -> Result<(), String> {
         let prev_clip = self.read_clipboard();
         self.set_clipboard(text.as_bytes().to_vec());
         let _ = self.roundtrip();
@@ -1844,29 +1821,13 @@ impl WaylandEngine {
         self.send_vkbd_ops(&ops)?;
         self.wait_clipboard_send(sends_before, 250);
 
-        if cursor_back_chars > 0 {
-            let left = self.c.xkb.inv().left;
-            ops.clear();
-            for _ in 0..cursor_back_chars {
-                ops.push(VkbdOp::Key(left, 1));
-                ops.push(VkbdOp::Key(left, 0));
-            }
-            self.send_vkbd_ops(&ops)?;
-        }
-
         if let Some(old) = prev_clip {
             self.set_clipboard(old);
         }
         Ok(())
     }
 
-    pub fn inject_expansion(
-        &mut self,
-        backspaces: usize,
-        text: &str,
-        cursor_back_chars: usize,
-        is_secret: bool,
-    ) -> Result<(), String> {
+    pub fn inject_expansion(&mut self, backspaces: usize, text: &str, is_secret: bool) -> Result<(), String> {
         let _ = self.pump_nonblocking();
         if self.c.session_locked {
             return Ok(());
@@ -1879,10 +1840,10 @@ impl WaylandEngine {
         let has_dc = self.c.dc_mgr_id != 0 && self.c.dc_dev_id != 0;
         let has_nontext_clip = self.c.own_clipboard.is_none() && self.c.sel_offer.0 != 0 && self.c.sel_offer.1 == 0;
         if should_use_paste(char_count, all_in_keymap, is_secret, has_dc, has_nontext_clip) {
-            self.inject_paste(backspaces, text, cursor_back_chars)
+            self.inject_paste(backspaces, text)
         } else {
-            let mut ops = Vec::with_capacity(backspaces * 2 + text.len() * 3 + cursor_back_chars * 2);
-            plan_type_ops(self.c.xkb.inv(), backspaces, text, cursor_back_chars, &mut ops);
+            let mut ops = Vec::with_capacity(backspaces * 2 + text.len() * 3);
+            plan_type_ops(self.c.xkb.inv(), backspaces, text, &mut ops);
             self.send_vkbd_ops(&ops)
         }
     }

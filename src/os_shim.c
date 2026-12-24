@@ -545,60 +545,6 @@ uint32_t br_ft_glyph_advance_u(void *f, uint32_t gid) {
     return (uint32_t)adv;
 }
 
-size_t br_fc_match_font(const char *pattern_str, char *out, size_t cap) {
-    if (!pattern_str || !out || cap == 0) return 0;
-    static struct {
-        int ready;
-        void *(*InitLoadConfigAndFonts)(void);
-        void  (*ConfigDestroy)(void *);
-        void *(*NameParse)(const unsigned char *);
-        int   (*ConfigSubstitute)(void *, void *, int);
-        void  (*DefaultSubstitute)(void *);
-        void *(*FontMatch)(void *, void *, int *);
-        int   (*PatternGetString)(const void *, const char *, int, unsigned char **);
-        void  (*PatternDestroy)(void *);
-    } fc;
-    if (!fc.ready) {
-        void *h = dlopen("libfontconfig.so.1", RTLD_LOCAL | RTLD_NOW);
-        if (h) {
-            *(void **)&fc.InitLoadConfigAndFonts = dlsym(h, "FcInitLoadConfigAndFonts");
-            *(void **)&fc.ConfigDestroy          = dlsym(h, "FcConfigDestroy");
-            *(void **)&fc.NameParse              = dlsym(h, "FcNameParse");
-            *(void **)&fc.ConfigSubstitute       = dlsym(h, "FcConfigSubstitute");
-            *(void **)&fc.DefaultSubstitute      = dlsym(h, "FcDefaultSubstitute");
-            *(void **)&fc.FontMatch              = dlsym(h, "FcFontMatch");
-            *(void **)&fc.PatternGetString       = dlsym(h, "FcPatternGetString");
-            *(void **)&fc.PatternDestroy         = dlsym(h, "FcPatternDestroy");
-        }
-        fc.ready = (fc.InitLoadConfigAndFonts && fc.ConfigDestroy && fc.NameParse &&
-                    fc.ConfigSubstitute && fc.DefaultSubstitute && fc.FontMatch &&
-                    fc.PatternGetString && fc.PatternDestroy) ? 1 : -1;
-    }
-    if (fc.ready < 0) return 0;
-    void *cfg = fc.InitLoadConfigAndFonts();
-    if (!cfg) return 0;
-    void *pat = fc.NameParse((const unsigned char *)pattern_str);
-    size_t n = 0;
-    if (pat) {
-        fc.ConfigSubstitute(cfg, pat, 0);
-        fc.DefaultSubstitute(pat);
-        int res = 0;
-        void *matched = fc.FontMatch(cfg, pat, &res);
-        if (matched) {
-            unsigned char *file = NULL;
-            if (fc.PatternGetString(matched, "file", 0, &file) == 0 && file) {
-                n = strlen((const char *)file);
-                if (n < cap) memcpy(out, file, n + 1);
-                else n = 0;
-            }
-            fc.PatternDestroy(matched);
-        }
-        fc.PatternDestroy(pat);
-    }
-    fc.ConfigDestroy(cfg);
-    return n;
-}
-
 static void set_ft_px(FT_Face face, uint32_t size_26_6) {
     FT_Size_RequestRec req;
     memset(&req, 0, sizeof(req));

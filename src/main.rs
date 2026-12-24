@@ -11,9 +11,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use automaton::{CommitFire, RankedHit, RollingMatcher, rank_entries};
-use catalog::{CaseStyle, Catalog, ZeroStr, collapse_ws, parse_tags_input, parse_triggers_input};
+use catalog::{Catalog, ZeroStr, collapse_ws, parse_tags_input, parse_triggers_input};
 use sfnt::FontStack;
-use source::{PromptSource, SopsSecretSource, UpsertPrompt, load_catalog_from, select_prompt_source};
+use source::{PromptSource, PttPromptSource, SopsSecretSource, UpsertPrompt, load_catalog_from};
 use textarea::{Clipboard, EditEffect, TextArea, cursor_to_rc, wrap_lines};
 use wayland::{
     KeyPress, PhysKbd, WaylandEngine, WlEvent, XKB_KEY_BACKSPACE, XKB_KEY_DELETE, XKB_KEY_DOWN, XKB_KEY_ESCAPE,
@@ -240,7 +240,7 @@ impl<'a> Canvas<'a> {
         text: &str,
     ) -> f32 {
         let pxs = px_size * self.scale;
-        let base_y = (y * self.scale + fonts.sans.ascent * (pxs * fonts.sans.inv_upm)).round() as i32;
+        let base_y = (y * self.scale + fonts.ascent * (pxs * fonts.inv_upm)).round() as i32;
         let mut pen_x = x * self.scale;
         let limit_x = (x + max_w) * self.scale;
         let ell_adv = fonts.get_cached('…', pxs, 0).0.adv;
@@ -439,8 +439,6 @@ struct EditDraft {
     editing_id: Option<String>,
     creating_new: bool,
     preserved_title: String,
-    word: bool,
-    propagate_case: bool,
     triggers: TextArea,
     tags: TextArea,
     body: TextArea,
@@ -575,8 +573,6 @@ impl UiState {
             editing_id: (!id.is_empty()).then(|| id.to_owned()),
             creating_new: false,
             preserved_title: cat.str(e.summary).to_owned(),
-            word: e.left_word() && e.right_word(),
-            propagate_case: e.propagate_case(),
             ..EditDraft::default()
         };
         let trigs: Vec<&str> = cat.entry_trigs(&e).iter().map(|&sp| cat.str(sp)).collect();
@@ -614,8 +610,6 @@ impl UiState {
             triggers,
             replace: draft.body.text.clone(),
             tags,
-            word: draft.word,
-            propagate_case: draft.propagate_case,
         })
     }
 
@@ -799,7 +793,6 @@ impl UiState {
 }
 
 struct Engine {
-    daemon_mode: bool,
     source: Box<dyn PromptSource>,
     secrets: SopsSecretSource,
     last_watch_fp: u64,
@@ -867,12 +860,11 @@ fn step_evdev_pure(
     matcher.process_evdev_event(val, kp_opt, any_key_held, any_chord_mod, now_ms)
 }
 
-fn trigger_signature_set(cat: &Catalog) -> Vec<(String, u8)> {
+fn trigger_signature_set(cat: &Catalog) -> Vec<String> {
     let mut out = Vec::with_capacity(cat.trigs.len());
     for e in &cat.entries {
-        let mask = e.flags & (catalog::ENTRY_LEFT_WORD | catalog::ENTRY_RIGHT_WORD | catalog::ENTRY_PROPAGATE_CASE);
         for &sp in cat.entry_trigs(e) {
-            out.push((cat.str(sp).to_owned(), mask));
+            out.push(cat.str(sp).to_owned());
         }
     }
     out
@@ -943,8 +935,8 @@ impl Engine {
                 if let Some(e) = self.cat.entries.get(idx)
                     && !e.is_secret()
                 {
-                    let expanded = self.cat.expand_ephemeral(e, CaseStyle::AsIs);
-                    self.wl.set_clipboard(expanded.text.as_bytes().to_vec());
+                    let expanded = self.cat.expand_ephemeral(e);
+                    self.wl.set_clipboard(expanded.as_bytes().to_vec());
                 }
             }
             PostCloseAction::Expand(idx) => {
@@ -952,12 +944,9 @@ impl Engine {
                     self.pending_popup_expand = Some(idx);
                 } else {
                     let _ = self.wl.roundtrip();
-                    self.fire_entry(idx, 0, CaseStyle::AsIs, "");
+                    self.fire_entry(idx, 0, "");
                 }
             }
-        }
-        if !self.daemon_mode && !self.wl.owns_clipboard() && self.pending_popup_expand.is_none() {
-            self.should_quit = true;
         }
     }
 
@@ -1081,8 +1070,8 @@ impl Engine {
                     let ent = &self.cat.entries[hit.idx];
                     if ent.is_secret() {
                         if *reveal_secret {
-                            let exp = self.cat.expand_ephemeral(ent, CaseStyle::AsIs);
-                            c.draw_body_text(fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &exp.text, 0, None);
+                            let exp = self.cat.expand_ephemeral(ent);
+                            c.draw_body_text(fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &exp, 0, None);
                         } else {
                             c.draw_line(fonts, 14.0, BODY_X, BODY_Y + 96.0, BODY_W, FG_DIM, 0, FG_DIM, "••••••••");
                         }
@@ -1170,34 +1159,26 @@ impl Engine {
             && !self.kbds.iter().any(PhysKbd::any_key_held)
         {
             self.pending_popup_expand = None;
-            self.fire_entry(idx, 0, CaseStyle::AsIs, "");
-            if !self.daemon_mode && !self.wl.owns_clipboard() {
-                self.should_quit = true;
-            }
+            self.fire_entry(idx, 0, "");
             return;
         }
         if let Some(cf) = cf_opt {
-            self.fire_entry(cf.entry_idx, cf.backspaces, cf.case_style, cf.tail_str());
+            self.fire_entry(cf.entry_idx, cf.backspaces, cf.tail_str());
         }
     }
 
-    fn fire_entry(&mut self, idx: usize, backspaces: usize, case_style: CaseStyle, tail: &str) {
+    fn fire_entry(&mut self, idx: usize, backspaces: usize, tail: &str) {
         let Some(ent) = self.cat.entries.get(idx) else { return };
-        let exp = self.cat.expand_ephemeral(ent, case_style);
+        let exp = self.cat.expand_ephemeral(ent);
         let is_secret = ent.is_secret();
         let res = if tail.is_empty() {
-            self.wl.inject_expansion(backspaces, &exp.text, exp.cursor_back_chars, is_secret)
+            self.wl.inject_expansion(backspaces, &exp, is_secret)
         } else {
-            let mut combined = String::with_capacity(exp.text.len() + tail.len());
-            combined.push_str(&exp.text);
+            let mut combined = String::with_capacity(exp.len() + tail.len());
+            combined.push_str(&exp);
             combined.push_str(tail);
             let z = ZeroStr::new(combined);
-            let back = if exp.cursor_back_chars > 0 {
-                exp.cursor_back_chars + tail.chars().count()
-            } else {
-                0
-            };
-            self.wl.inject_expansion(backspaces, &z, back, is_secret)
+            self.wl.inject_expansion(backspaces, &z, is_secret)
         };
         if let Err(e) = res {
             eprintln!("brev: expand failed: {e}");
@@ -1280,11 +1261,6 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
                 eng.close_popup(PostCloseAction::None);
             }
             WlEvent::FocusChanged => eng.matcher.reset(),
-            WlEvent::ClipboardCancelled => {
-                if !eng.daemon_mode && !eng.wl.overlay_open() && eng.pending_popup_expand.is_none() {
-                    eng.should_quit = true;
-                }
-            }
             WlEvent::KeyRelease(kc) => {
                 if eng.held_repeat.is_some_and(|h| h.raw_code == kc) {
                     eng.stop_repeat();
@@ -1321,18 +1297,16 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
     Ok(())
 }
 
-fn run_reactor(daemon_mode: bool) -> Result<(), String> {
-    let mut lock_fd = -1;
-    if daemon_mode {
-        let lock_path = format!("{}/brev.lock", secure_runtime_dir()?);
-        let cs = CString::new(lock_path.as_str()).map_err(|_| "invalid lock path")?;
-        lock_fd = unsafe { br_acquire_lock(cs.as_ptr()) };
-        if lock_fd < 0 {
-            return Err("brev daemon is already running (brev.lock held)".into());
-        }
+fn run_daemon() -> Result<(), String> {
+    let lock_path = format!("{}/brev.lock", secure_runtime_dir()?);
+    let cs = CString::new(lock_path.as_str()).map_err(|_| "invalid lock path")?;
+    let lock_fd = unsafe { br_acquire_lock(cs.as_ptr()) };
+    if lock_fd < 0 {
+        return Err("brev daemon is already running (brev.lock held)".into());
     }
 
-    let (source, secrets) = select_prompt_source();
+    let source: Box<dyn PromptSource> = Box::new(PttPromptSource::from_env()?);
+    let secrets = SopsSecretSource::from_env();
     let cat = load_catalog_from(source.as_ref(), &secrets);
     let last_watch_fp = source.watch_fingerprint().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ secrets.watch_fingerprint();
     let matcher = RollingMatcher::compile_catalog(&cat);
@@ -1340,9 +1314,7 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
 
     let epfd = unsafe { br_epoll_create() };
     if epfd < 0 {
-        if lock_fd >= 0 {
-            unsafe { br_close(lock_fd) };
-        }
+        unsafe { br_close(lock_fd) };
         return Err("epoll_create1 failed".into());
     }
     let repeat_fd = unsafe { br_timerfd_create() };
@@ -1357,35 +1329,29 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
         }
     }
 
-    let (mut ipc_fd, mut ino_cfg, mut ino_dev) = (-1, -1, -1);
-    let mut kbds: Vec<PhysKbd> = Vec::new();
-
-    if daemon_mode {
-        if let Ok(sp) = ipc_sock_path()
-            && let Ok(cs) = CString::new(sp)
-        {
-            ipc_fd = unsafe { br_ipc_listen(cs.as_ptr()) };
-            if ipc_fd >= 0 {
-                unsafe { br_epoll_add(epfd, ipc_fd, TAG_IPC) };
-            }
+    let (mut ipc_fd, ino_cfg, ino_dev) = (-1, unsafe { br_inotify_create() }, unsafe { br_inotify_create() });
+    if let Ok(sp) = ipc_sock_path()
+        && let Ok(cs) = CString::new(sp)
+    {
+        ipc_fd = unsafe { br_ipc_listen(cs.as_ptr()) };
+        if ipc_fd >= 0 {
+            unsafe { br_epoll_add(epfd, ipc_fd, TAG_IPC) };
         }
-        ino_cfg = unsafe { br_inotify_create() };
-        if ino_cfg >= 0 {
-            arm_cfg_watches(ino_cfg, source.as_ref(), &secrets);
-            unsafe { br_epoll_add(epfd, ino_cfg, TAG_INOTIFY_CFG) };
-        }
-        ino_dev = unsafe { br_inotify_create() };
-        if ino_dev >= 0 {
-            unsafe {
-                br_inotify_watch_dev(ino_dev, c"/dev/input".as_ptr());
-                br_epoll_add(epfd, ino_dev, TAG_INOTIFY_DEV);
-            }
-        }
-        scan_evdev_inputs(epfd, &mut kbds, wl.xkb());
     }
+    if ino_cfg >= 0 {
+        arm_cfg_watches(ino_cfg, source.as_ref(), &secrets);
+        unsafe { br_epoll_add(epfd, ino_cfg, TAG_INOTIFY_CFG) };
+    }
+    if ino_dev >= 0 {
+        unsafe {
+            br_inotify_watch_dev(ino_dev, c"/dev/input".as_ptr());
+            br_epoll_add(epfd, ino_dev, TAG_INOTIFY_DEV);
+        }
+    }
+    let mut kbds: Vec<PhysKbd> = Vec::new();
+    scan_evdev_inputs(epfd, &mut kbds, wl.xkb());
 
     let mut eng = Engine {
-        daemon_mode,
         source,
         secrets,
         last_watch_fp,
@@ -1402,10 +1368,6 @@ fn run_reactor(daemon_mode: bool) -> Result<(), String> {
         held_repeat: None,
     };
     eng.ui.refilter(&eng.cat);
-
-    if !daemon_mode {
-        eng.open_popup()?;
-    }
 
     let mut tags = [0u64; 32];
     while !eng.should_quit {
@@ -1532,8 +1494,7 @@ fn main() {
     unsafe { br_harden_process() };
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "toggle".into());
     let res = match cmd.as_str() {
-        "daemon" => run_reactor(true),
-        "popup" => run_reactor(false),
+        "daemon" => run_daemon(),
         "toggle" => {
             let ipc_rc = ipc_sock_path()
                 .ok()
@@ -1541,11 +1502,11 @@ fn main() {
                 .map_or(-1, |cs| unsafe { br_ipc_request(cs.as_ptr(), b"T".as_ptr(), 1) });
             match ipc_rc {
                 0 => Ok(()),
-                -1 => run_reactor(false),
+                -1 => Err("brev daemon is not running".into()),
                 _ => Err("unable to toggle brev popup (session locked or font error)".into()),
             }
         }
-        other => Err(format!("unknown command '{other}' (expected: daemon | toggle | popup)")),
+        other => Err(format!("unknown command '{other}' (expected: daemon | toggle)")),
     };
     if let Err(e) = res {
         eprintln!("brev: {e}");
@@ -1558,106 +1519,59 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::time::Instant;
-    use crate::automaton::{FireAction, IDLE_RESET_MS, TriggerSpec, is_word_sep};
-    use crate::source::YamlPromptSource;
+    use crate::automaton::{FireAction, IDLE_RESET_MS};
     use crate::textarea::rc_to_cursor;
 
-    fn test_load_dir(dir: &std::path::Path) -> Catalog {
-        let src = YamlPromptSource::new(dir.to_path_buf());
-        let secrets = SopsSecretSource::from_dir(dir);
-        load_catalog_from(&src, &secrets)
-    }
-
-    fn spec_step_string(specs: &[TriggerSpec<'_>], buf: &mut Vec<char>, ch: char) -> Option<FireAction> {
+    fn spec_step_string(triggers: &[(&str, usize)], buf: &mut Vec<char>, ch: char) -> Option<FireAction> {
         buf.push(ch);
         let n = buf.len();
-        let left_ok_at = |s: usize, b: &[char]| s == 0 || is_word_sep(b[s - 1]);
-
-        let mut best: Option<(usize, usize, CaseStyle, bool)> = None;
-        for sp in specs {
-            let tc: Vec<char> = sp.trig.chars().collect();
-            if tc.is_empty() {
-                continue;
-            }
-            if sp.right_word {
-                if is_word_sep(ch) && n > tc.len() {
-                    let st = n - 1 - tc.len();
-                    if (!sp.left_word || left_ok_at(st, buf))
-                        && buf[st..n - 1] == tc[..]
-                        && best.is_none_or(|(bs, _, _, _)| st < bs)
-                    {
-                        best = Some((st, sp.entry_idx, CaseStyle::AsIs, true));
+        let best_at = |end: usize, b: &[char]| -> Option<(usize, usize)> {
+            let mut best: Option<(usize, usize)> = None;
+            for &(trig, idx) in triggers {
+                let tc: Vec<char> = trig.chars().collect();
+                if !tc.is_empty() && end >= tc.len() {
+                    let st = end - tc.len();
+                    if b[st..end] == tc[..] && best.is_none_or(|(bs, _)| st < bs) {
+                        best = Some((st, idx));
                     }
                 }
-            } else if n >= tc.len() {
-                let st = n - tc.len();
-                if (!sp.left_word || left_ok_at(st, buf))
-                    && buf[st..n] == tc[..]
-                    && best.is_none_or(|(bs, _, _, brw)| st < bs || (st == bs && brw))
-                {
-                    best = Some((st, sp.entry_idx, CaseStyle::AsIs, false));
+            }
+            best
+        };
+        let min_ext_at = |end: usize, b: &[char]| -> Option<usize> {
+            let mut min_ext: Option<usize> = None;
+            for &(trig, _) in triggers {
+                let tc: Vec<char> = trig.chars().collect();
+                for plen in 1..=tc.len().saturating_sub(1).min(end) {
+                    let st = end - plen;
+                    if b[st..end] == tc[..plen] {
+                        min_ext = Some(min_ext.map_or(st, |m| m.min(st)));
+                    }
                 }
             }
-        }
+            min_ext
+        };
 
-        let mut min_ext: Option<usize> = None;
-        for sp in specs {
-            let tc: Vec<char> = sp.trig.chars().collect();
-            let max_p = if sp.right_word { tc.len() } else { tc.len().saturating_sub(1) };
-            for plen in 1..=max_p.min(n) {
-                let st = n - plen;
-                if (!sp.left_word || left_ok_at(st, buf)) && buf[st..n] == tc[..plen] {
-                    min_ext = Some(min_ext.map_or(st, |m| m.min(st)));
-                }
-            }
-        }
-
-        if let Some((bs, bidx, bcs, brw)) = best
+        let best = best_at(n, buf);
+        let min_ext = min_ext_at(n, buf);
+        if let Some((bs, bidx)) = best
             && !min_ext.is_some_and(|m| m <= bs)
         {
             let del = n - bs;
-            let tail = if brw { vec![ch] } else { vec![] };
             buf.clear();
-            return FireAction::from_tail(bidx, del, bcs, &tail);
+            return FireAction::from_tail(bidx, del, &[]);
         }
 
         for end_pos in (1..n).rev() {
-            if !is_word_sep(buf[end_pos]) {
-                continue;
-            }
-            let mut cand_at_end: Option<(usize, usize)> = None;
-            for sp in specs {
-                if sp.right_word {
-                    continue;
-                }
-                let tc: Vec<char> = sp.trig.chars().collect();
-                if end_pos >= tc.len() {
-                    let st = end_pos - tc.len();
-                    if (!sp.left_word || left_ok_at(st, buf))
-                        && buf[st..end_pos] == tc[..]
-                        && cand_at_end.is_none_or(|(cs, _)| st < cs)
-                    {
-                        cand_at_end = Some((st, sp.entry_idx));
-                    }
-                }
-            }
-            if let Some((cst, cidx)) = cand_at_end {
-                let shadowed_throughout = (end_pos..n).all(|k| {
-                    specs.iter().any(|sp| {
-                        let tc: Vec<char> = sp.trig.chars().collect();
-                        let max_p = if sp.right_word { tc.len() } else { tc.len().saturating_sub(1) };
-                        (1..=max_p.min(k)).any(|plen| {
-                            let pst = k - plen;
-                            pst <= cst && (!sp.left_word || left_ok_at(pst, buf)) && buf[pst..k] == tc[..plen]
-                        })
-                    })
-                });
+            if let Some((cst, cidx)) = best_at(end_pos, buf) {
+                let shadowed_throughout = (end_pos..n).all(|k| min_ext_at(k, buf).is_some_and(|m| m <= cst));
                 if shadowed_throughout && !min_ext.is_some_and(|m| m <= cst) {
                     let del = n - cst;
                     let tail = buf[end_pos..n].to_vec();
                     buf.clear();
-                    return FireAction::from_tail(cidx, del, CaseStyle::AsIs, &tail);
+                    return FireAction::from_tail(cidx, del, &tail);
                 }
                 break;
             }
@@ -1789,10 +1703,6 @@ mod tests {
                 triggers: vec![format!(":e{i}")],
                 replace: ZeroStr::new(format!("Editable body line {i} for popup UI verification.")),
                 tags: vec!["work".into()],
-                word: false,
-                left_word: false,
-                right_word: false,
-                propagate_case: false,
                 editable: true,
                 secret: None,
             })
@@ -1803,10 +1713,6 @@ mod tests {
             triggers: vec![":ro".into()],
             replace: ZeroStr::new("Immutable text".into()),
             tags: vec!["sys".into()],
-            word: false,
-            left_word: false,
-            right_word: false,
-            propagate_case: false,
             editable: false,
             secret: None,
         });
@@ -1816,10 +1722,6 @@ mod tests {
             triggers: vec![":sec".into()],
             replace: ZeroStr::new(String::new()),
             tags: vec!["secret".into()],
-            word: false,
-            left_word: false,
-            right_word: false,
-            propagate_case: false,
             editable: false,
             secret: Some((PathBuf::from("/nonexistent/sec.yml"), 0)),
         });
@@ -1955,7 +1857,7 @@ mod tests {
         let inv = xkb.inv();
         let raw_km = xkb.raw_keymap();
         assert!(!raw_km.is_empty());
-        assert!(inv.bksp > 0 && inv.tab > 0 && inv.ret > 0 && inv.left > 0 && inv.ctrl_key > 0 && inv.shift_key > 0);
+        assert!(inv.bksp > 0 && inv.tab > 0 && inv.ret > 0 && inv.ctrl_key > 0 && inv.shift_key > 0);
 
         // 0. Routing policy invariants: secrets & non-text clipboards (e.g. PNG screenshots) NEVER use clipboard paste.
         assert!(!should_use_paste(500, true, true, true, false), "secret must NEVER route to clipboard");
@@ -1992,7 +1894,7 @@ mod tests {
             "fn()",
         ];
         for &sample in &corpus {
-            plan_type_ops(inv, 3, sample, 2, &mut ops);
+            plan_type_ops(inv, 3, sample, &mut ops);
             for &op in &ops {
                 if let VkbdOp::Key(ev, _) = op {
                     assert!(ev < 108, "evdev {ev} enters forbidden 108..255 collision range for {sample:?}");
@@ -2001,10 +1903,7 @@ mod tests {
             let (decoded, pastes, bksp, lefts, final_mods) =
                 replay_vkbd_through_xkb(raw_km, &ops).expect("libxkbcommon gb replay failed");
             assert_eq!(decoded, sample, "live gb XKB roundtrip mismatch");
-            assert_eq!(pastes, 0);
-            assert_eq!(bksp, 3);
-            assert_eq!(lefts, 2);
-            assert_eq!(final_mods, 0, "dangling modifier mask after typing");
+            assert_eq!((pastes, bksp, lefts, final_mods), (0, 3, 0, 0));
         }
 
         // 2. Universal Ctrl+Shift+V paste chord decoded through real libxkbcommon against the live `gb` keymap.
@@ -2040,7 +1939,7 @@ mod tests {
                 s.push(ch);
             }
             total_chars += s.chars().count();
-            plan_type_ops(inv, round % 5, &s, round % 3, &mut ops);
+            plan_type_ops(inv, round % 5, &s, &mut ops);
             let mut shift_down = 0i32;
             let mut l3_down = 0i32;
             for &op in &ops {
@@ -2058,32 +1957,30 @@ mod tests {
             if round % 50 == 0 {
                 let (dec, _, bk, lf, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
                 assert_eq!(dec, s);
-                assert_eq!(bk, round % 5);
-                assert_eq!(lf, round % 3);
-                assert_eq!(fm, 0);
+                assert_eq!((bk, lf, fm), (round % 5, 0, 0));
             }
         }
         let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
 
         // 4. Exhaustive fidelity check across EVERY live PTT prompt (100% of user's real catalog).
         let mut live_checked = 0usize;
-        if let Ok(ptt_src) = crate::source::PttPromptSource::from_env() {
-            let empty_sec = SopsSecretSource { files: Vec::new(), scan_dir: None };
+        if let Ok(ptt_src) = PttPromptSource::from_env() {
+            let empty_sec = SopsSecretSource { file: None };
             let live_cat = load_catalog_from(&ptt_src, &empty_sec);
             for ent in &live_cat.entries {
-                let exp = live_cat.expand_ephemeral(ent, CaseStyle::AsIs);
-                let all_in_km = inv.can_type_all(&exp.text);
-                let char_count = exp.text.chars().count();
+                let exp = live_cat.expand_ephemeral(ent);
+                let all_in_km = inv.can_type_all(&exp);
+                let char_count = exp.chars().count();
                 if should_use_paste(char_count, all_in_km, ent.is_secret(), true, false) {
                     plan_paste_ops(inv, 0, &mut ops);
                     let (_, pastes, _, _, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
                     assert_eq!((pastes, fm), (1, 0), "paste failed for {}", live_cat.primary(ent));
                 } else {
                     assert!(all_in_km, "prompt {} routed to typing with unmapped char", live_cat.primary(ent));
-                    plan_type_ops(inv, 0, &exp.text, exp.cursor_back_chars, &mut ops);
-                    let (dec, _, _, lf, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
-                    assert_eq!(dec, &*exp.text, "GB XKB mismatch on live prompt {}", live_cat.primary(ent));
-                    assert_eq!((lf, fm), (exp.cursor_back_chars, 0));
+                    plan_type_ops(inv, 0, &exp, &mut ops);
+                    let (dec, _, _, _, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
+                    assert_eq!(dec, &*exp, "GB XKB mismatch on live prompt {}", live_cat.primary(ent));
+                    assert_eq!(fm, 0);
                 }
                 live_checked += 1;
             }
@@ -2104,16 +2001,16 @@ mod tests {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut writer = stream;
 
-        let ptt_src = crate::source::PttPromptSource::from_env().expect("ptt binary required");
-        let empty_sec = SopsSecretSource { files: Vec::new(), scan_dir: None };
+        let ptt_src = PttPromptSource::from_env().expect("ptt binary required");
+        let empty_sec = SopsSecretSource { file: None };
         let live_cat = load_catalog_from(&ptt_src, &empty_sec);
         assert!(!live_cat.entries.is_empty(), "no live PTT prompts found");
 
         let mut wl = WaylandEngine::connect().expect("WaylandEngine::connect failed");
         for ent in &live_cat.entries {
             let trig = live_cat.primary(ent);
-            let exp = live_cat.expand_ephemeral(ent, CaseStyle::AsIs);
-            let expected_hex: String = exp.text.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            let exp = live_cat.expand_ephemeral(ent);
+            let expected_hex: String = exp.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
             writeln!(writer, "PREP {trig} {expected_hex}").unwrap();
             writer.flush().unwrap();
             let mut line = String::new();
@@ -2121,7 +2018,7 @@ mod tests {
             assert_eq!(line.trim(), "GO", "harness did not reply GO for {trig}: {line:?}");
 
             let t0 = Instant::now();
-            wl.inject_expansion(0, &exp.text, exp.cursor_back_chars, ent.is_secret())
+            wl.inject_expansion(0, &exp, ent.is_secret())
                 .unwrap_or_else(|e| panic!("inject_expansion failed on {trig}: {e}"));
             let inject_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -2131,7 +2028,7 @@ mod tests {
             reader.read_line(&mut line).unwrap();
             let resp = line.trim();
             assert!(resp.starts_with("OK "), "E2E MISMATCH on {trig}: {resp}");
-            println!("E2E {trig:<6} len={:<4} inject={inject_ms:>6.2}ms  {resp}", exp.text.len());
+            println!("E2E {trig:<6} len={:<4} inject={inject_ms:>6.2}ms  {resp}", exp.len());
         }
         writeln!(writer, "DONE").unwrap();
         writer.flush().unwrap();
@@ -2139,111 +2036,125 @@ mod tests {
 
     #[test]
     fn prompt_source_crud_tags_and_inline_dates() {
-        let td = PathBuf::from(format!("/tmp/brev-src-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&td);
-        fs::create_dir_all(&td).unwrap();
+        struct MemSource(RefCell<Vec<(String, UpsertPrompt)>>);
+        impl PromptSource for MemSource {
+            fn name(&self) -> &'static str { "mem" }
+            fn watch_dirs(&self) -> Vec<PathBuf> { Vec::new() }
+            fn watch_fingerprint(&self) -> u64 { 0 }
+            fn load(&self, _errors: &mut Vec<String>) -> Vec<crate::source::SourceRecord> {
+                self.0.borrow().iter().map(|(id, p)| crate::source::SourceRecord {
+                    id: Some(id.clone()),
+                    title: p.title.clone(),
+                    triggers: p.triggers.clone(),
+                    replace: ZeroStr::new(p.replace.clone()),
+                    tags: p.tags.clone(),
+                    editable: true,
+                    secret: None,
+                }).collect()
+            }
+            fn upsert(&self, req: &UpsertPrompt) -> Result<String, String> {
+                let mut rows = self.0.borrow_mut();
+                if let Some(id) = &req.id
+                    && let Some((_, slot)) = rows.iter_mut().find(|(k, _)| k == id)
+                {
+                    *slot = UpsertPrompt {
+                        id: Some(id.clone()),
+                        title: req.title.clone(),
+                        triggers: req.triggers.clone(),
+                        replace: req.replace.clone(),
+                        tags: req.tags.clone(),
+                    };
+                    return Ok(id.clone());
+                }
+                let id = format!("mem/{}", rows.len());
+                rows.push((id.clone(), UpsertPrompt {
+                    id: Some(id.clone()),
+                    title: req.title.clone(),
+                    triggers: req.triggers.clone(),
+                    replace: req.replace.clone(),
+                    tags: req.tags.clone(),
+                }));
+                Ok(id)
+            }
+            fn delete(&self, id: &str) -> Result<(), String> {
+                self.0.borrow_mut().retain(|(k, _)| k != id);
+                Ok(())
+            }
+        }
 
-        let yaml_src = YamlPromptSource::new(td.clone());
-        let secrets = SopsSecretSource::from_dir(&td);
+        let mem_src = MemSource(RefCell::new(Vec::new()));
+        let secrets = SopsSecretSource { file: None };
 
-        // Create two prompts with tags, inline {{date:...}}, and multiline body
-        let id1 = yaml_src
+        let id1 = mem_src
             .upsert(&UpsertPrompt {
                 id: None,
                 title: "Daily note header".into(),
                 triggers: vec![":dn".into(), ":Dn".into()],
-                replace: "Date: {{date:%Y-%m-%d}}\nBody: $|$".into(),
+                replace: "Date: {{date:%Y-%m-%d}}\nBody: ".into(),
                 tags: vec!["time".into(), "daily".into()],
-                word: false,
-                propagate_case: false,
             })
-            .expect("create prompt 1");
-        let id2 = yaml_src
+            .unwrap();
+        let id2 = mem_src
             .upsert(&UpsertPrompt {
                 id: None,
                 title: "Zero sum review".into(),
                 triggers: vec![":zs".into()],
                 replace: "Prosecute coldly.".into(),
                 tags: vec!["review".into(), "loop".into()],
-                word: false,
-                propagate_case: false,
             })
-            .expect("create prompt 2");
+            .unwrap();
 
-        let cat = load_catalog_from(&yaml_src, &secrets);
+        let cat = load_catalog_from(&mem_src, &secrets);
         assert!(cat.errors.is_empty());
         assert_eq!(cat.entries.len(), 2);
 
-        // Verify `#tag` filtering
         let mut hits = Vec::new();
         rank_entries(&cat, "#daily", &mut hits);
         assert_eq!(hits.len(), 1);
         assert_eq!(cat.primary(&cat.entries[hits[0].idx]), ":dn");
-
         rank_entries(&cat, "#loop zs", &mut hits);
         assert_eq!(hits.len(), 1);
         assert_eq!(cat.primary(&cat.entries[hits[0].idx]), ":zs");
-
         rank_entries(&cat, "#nonexistent", &mut hits);
         assert!(hits.is_empty());
 
-        // Verify inline `{{date:%Y-%m-%d}}` + `$|$` expansion
         let dn_ent = cat.entries.iter().find(|e| cat.primary(e) == ":dn").unwrap();
-        let exp = cat.expand_ephemeral(dn_ent, CaseStyle::AsIs);
-        assert!(!exp.text.contains("{{date:"), "inline date must expand: {}", &*exp.text);
-        assert!(exp.text.starts_with("Date: 20") && exp.text.ends_with("\nBody: "));
-        assert_eq!(exp.cursor_back_chars, 0);
+        let exp = cat.expand_ephemeral(dn_ent);
+        assert!(!exp.contains("{{date:") && exp.starts_with("Date: 20") && exp.ends_with("\nBody: "));
 
-        // Update prompt 1 in place
-        let id1_updated = yaml_src
-            .upsert(&UpsertPrompt {
+        assert_eq!(
+            mem_src.upsert(&UpsertPrompt {
                 id: Some(id1.clone()),
                 title: "Updated daily note".into(),
                 triggers: vec![":dn".into()],
                 replace: "Updated multiline\nline 2".into(),
                 tags: vec!["updated".into()],
-                word: true,
-                propagate_case: true,
-            })
-            .expect("update prompt 1");
-        assert_eq!(id1_updated, id1);
-
-        let cat2 = load_catalog_from(&yaml_src, &secrets);
-        assert_eq!(cat2.entries.len(), 2);
-        let upd = cat2.entries.iter().find(|e| cat2.entry_id(e) == id1).unwrap();
-        assert_eq!(cat2.str(upd.summary), "Updated daily note");
-        assert_eq!(cat2.str(upd.body), "Updated multiline\nline 2");
-        assert!(upd.left_word() && upd.right_word() && upd.propagate_case());
-
-        // Delete prompt 2
-        yaml_src.delete(&id2).expect("delete prompt 2");
-        let cat3 = load_catalog_from(&yaml_src, &secrets);
+            }).unwrap(),
+            id1
+        );
+        mem_src.delete(&id2).unwrap();
+        let cat3 = load_catalog_from(&mem_src, &secrets);
         assert_eq!(cat3.entries.len(), 1);
-        assert_eq!(cat3.primary(&cat3.entries[0]), ":dn");
+        assert_eq!(cat3.str(cat3.entries[0].body), "Updated multiline\nline 2");
 
-        let _ = fs::remove_dir_all(&td);
-
-        // Verify PTT JSON row parser with real SQLite JSON-string arrays, integer bools, and nulls
+        // Verify PTT JSON row parser with real SQLite JSON-string arrays and nulls
         let ptt_json = r#"[
-          {"id":"note/abc123","title":"First principles","triggers":"[\":fp\",\":Fp\"]","replace":"Apply blue-sky thinking.\nLine 2","promptTags":"[\"design\",\"deep\"]","word":0,"propagateCase":1},
-          {"id":"note/def456","title":null,"triggers":"[\":now\"]","replace":"{{date:%H:%M}}","promptTags":null,"word":1,"propagateCase":0}
+          {"id":"note/abc123","title":"First principles","triggers":"[\":fp\",\":Fp\"]","replace":"Apply blue-sky thinking.\nLine 2","promptTags":"[\"design\",\"deep\"]"},
+          {"id":"note/def456","title":null,"triggers":"[\":now\"]","replace":"{{date:%H:%M}}","promptTags":null}
         ]"#;
         let ptt_recs = crate::source::parse_ptt_prompt_rows(ptt_json).expect("parse PTT rows");
         assert_eq!(ptt_recs.len(), 2);
         assert_eq!(ptt_recs[0].id.as_deref(), Some("note/abc123"));
         assert_eq!(ptt_recs[0].triggers, vec![":fp", ":Fp"]);
         assert_eq!(ptt_recs[0].tags, vec!["design", "deep"]);
-        assert!(!ptt_recs[0].word && ptt_recs[0].propagate_case);
         assert_eq!(ptt_recs[1].title, "");
-        assert!(ptt_recs[1].tags.is_empty() && ptt_recs[1].word && !ptt_recs[1].propagate_case);
+        assert!(ptt_recs[1].tags.is_empty());
 
-        // Verify exact `ptt --format json write --apply` response entityId extraction
         let write_resp = r#"{"status":"applied","writeId":"abc","operations":[{"entityId":"note/xYz123","status":"applied","changedFields":["title"]}]}"#;
         assert_eq!(crate::source::extract_written_entity_id(write_resp).as_deref(), Some("note/xYz123"));
 
-        // Verify br_harden_process() does not break synchronous child process collection (no SA_NOCLDWAIT ECHILD!)
         unsafe { br_harden_process() };
-        if let Ok(ptt_src) = crate::source::PttPromptSource::from_env() {
+        if let Ok(ptt_src) = PttPromptSource::from_env() {
             let mut errs = Vec::new();
             let _ = ptt_src.load(&mut errs);
             assert!(
@@ -2280,39 +2191,8 @@ mod tests {
         let hit_w2 = m_w2.feed_char('y').expect("W2: x:m y MUST commit deferred :m and replay ' y'");
         assert_eq!((hit_w2.entry_idx, hit_w2.backspaces, hit_w2.tail_str()), (0, 4, " y"));
 
-        let mut m_word = RollingMatcher::compile_specs(&[TriggerSpec {
-            trig: "btw",
-            entry_idx: 0,
-            left_word: true,
-            right_word: true,
-            propagate_case: true,
-        }]);
-        for c in "abtw ".chars() {
-            assert_eq!(m_word.feed_char(c), None, "word:true must NOT fire mid-word 'abtw '");
-        }
-        for c in "Btw".chars() {
-            assert_eq!(m_word.feed_char(c), None);
-        }
-        let hit_word = m_word.feed_char(',').expect("word:true 'Btw,' must fire on right separator");
-        assert_eq!(
-            (hit_word.entry_idx, hit_word.backspaces, hit_word.case_style, hit_word.tail_str()),
-            (0, 4, CaseStyle::Capitalized, ",")
-        );
-
-        let cand_pool: [(&str, bool); 11] = [
-            (":a", false),
-            (":ab", false),
-            ("x:ab", false),
-            ("x:abc", false),
-            (":a b", false),
-            ("a:abz", false),
-            (":b", false),
-            (":ba", false),
-            ("ab", true),
-            ("b", true),
-            ("x:a.b", false),
-        ];
-        let trace_inputs = ["x:ab ", "x:abc", "a:abz", "a:ab ", "x:a y", "x:a.b", "x:a,b", "ab ", "xab ", "b.", ":a2:ab"];
+        let cand_pool = [":a", ":ab", "x:ab", "x:abc", ":a b", "a:abz", ":b", ":ba", "x:a.b"];
+        let trace_inputs = ["x:ab ", "x:abc", "a:abz", "a:ab ", "x:a y", "x:a.b", "x:a,b", ":a2:ab"];
         let mut dict_count = 0usize;
         for mask in 1u32..(1u32 << cand_pool.len()) {
             if mask.count_ones() > 4 {
@@ -2320,18 +2200,12 @@ mod tests {
             }
             dict_count += 1;
             let mut specs = Vec::new();
-            for (i, &(tr, w)) in cand_pool.iter().enumerate() {
+            for (i, &tr) in cand_pool.iter().enumerate() {
                 if ((mask >> i) & 1) != 0 {
-                    specs.push(TriggerSpec {
-                        trig: tr,
-                        entry_idx: specs.len(),
-                        left_word: w,
-                        right_word: w,
-                        propagate_case: false,
-                    });
+                    specs.push((tr, specs.len()));
                 }
             }
-            let mut rm = RollingMatcher::compile_specs(&specs);
+            let mut rm = RollingMatcher::compile_slice(&specs);
             for &inp in &trace_inputs {
                 rm.reset();
                 let mut sbuf = Vec::new();
@@ -2342,19 +2216,18 @@ mod tests {
                 }
             }
         }
-        println!("PASS: Exhaustive \\forall-T dictionary equivalence across {dict_count} overlapping/word trigger topologies == Denotational Spec");
+        println!("PASS: Exhaustive \\forall-T dictionary equivalence across {dict_count} overlapping trigger topologies == Denotational Spec");
 
         let stream_specs = [
-            TriggerSpec { trig: ":m", entry_idx: 0, left_word: false, right_word: false, propagate_case: false },
-            TriggerSpec { trig: ":m1", entry_idx: 1, left_word: false, right_word: false, propagate_case: false },
-            TriggerSpec { trig: ":m.z", entry_idx: 2, left_word: false, right_word: false, propagate_case: false },
-            TriggerSpec { trig: "x:m1", entry_idx: 3, left_word: false, right_word: false, propagate_case: false },
-            TriggerSpec { trig: "a:dtz", entry_idx: 4, left_word: false, right_word: false, propagate_case: false },
-            TriggerSpec { trig: ":dt", entry_idx: 5, left_word: false, right_word: false, propagate_case: false },
-            TriggerSpec { trig: ":λ", entry_idx: 6, left_word: false, right_word: false, propagate_case: false },
-            TriggerSpec { trig: "btw", entry_idx: 7, left_word: true, right_word: true, propagate_case: false },
+            (":m", 0),
+            (":m1", 1),
+            (":m.z", 2),
+            ("x:m1", 3),
+            ("a:dtz", 4),
+            (":dt", 5),
+            (":λ", 6),
         ];
-        let mut rm = RollingMatcher::compile_specs(&stream_specs);
+        let mut rm = RollingMatcher::compile_slice(&stream_specs);
         let mut sbuf: Vec<char> = Vec::new();
         let alphabet = [':', 'm', '1', '.', 'z', 'x', 'a', 'd', 't', 'b', 'w', 'λ', ' ', ',', '\x08'];
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
@@ -2616,65 +2489,39 @@ mod tests {
         let td = PathBuf::from(format!("/tmp/brev-selftest-{}", std::process::id()));
         let _ = fs::remove_dir_all(&td);
         fs::create_dir_all(&td).unwrap();
+        let sec_path = td.join("brev_secrets.yml");
         fs::write(
-            td.join("adv.yml"),
-            "---\nmatches:\n  - trigger: \":doc\"\n    replace: |2\n        indented line\n  - triggers: [\n      \":fl\",\n      \":FL\"\n      ]\n    label: \"Production AWS read-only analytics credentials for staging cluster eu-west-2\"\n    replace: \"fn($|$)\"\n  - trigger: \":esc\"\n    replace: \"\\U0001F600 A\\uD83D\\uDE00B\"\n",
+            &sec_path,
+            "matches:\n  - trigger: \":esc\"\n    replace: \"\\U0001F600 A\\uD83D\\uDE00B\"\n  - label: \"Triggerless vault root credential for region ap-northeast-1\"\n    replace: \"SYNTH_NON_LIVE_TEST_VAL\"\n",
         )
         .unwrap();
-        fs::write(
-            td.join("secrets.yml"),
-            "matches:\n  - label: \"Triggerless vault root credential for region ap-northeast-1\"\n    replace: \"SYNTH_NON_LIVE_TEST_VAL\"\n",
-        )
-        .unwrap();
-        let adv_cat = test_load_dir(&td);
-        assert!(adv_cat.errors.is_empty(), "unexpected YAML errors: {:?}", adv_cat.errors);
-        assert_eq!(adv_cat.entries.len(), 4, "all W4A/W4B/W4C/W4D/W4E entries must load");
-
-        let fl_ent = adv_cat.entries.iter().find(|e| adv_cat.primary(e) == ":fl").unwrap();
-        let fl_exp = adv_cat.expand_ephemeral(fl_ent, CaseStyle::AsIs);
-        assert_eq!((&*fl_exp.text, fl_exp.cursor_back_chars), ("fn()", 1));
-
-        let esc_ent = adv_cat.entries.iter().find(|e| adv_cat.primary(e) == ":esc").unwrap();
-        assert_eq!(&*adv_cat.expand_ephemeral(esc_ent, CaseStyle::AsIs).text, "😀 A😀B");
-
-        let sec_ent = adv_cat.entries.iter().find(|e| e.is_secret()).unwrap();
-        assert_eq!(sec_ent.body.len, 0);
-        assert_eq!(&*adv_cat.expand_ephemeral(sec_ent, CaseStyle::AsIs).text, "SYNTH_NON_LIVE_TEST_VAL");
+        let sec_src = SopsSecretSource { file: Some(sec_path.clone()) };
+        let mut errs = Vec::new();
+        let sec_cat = Catalog::from_records(sec_src.load(&mut errs), errs);
+        assert!(sec_cat.errors.is_empty() && sec_cat.entries.len() == 2);
+        let esc_ent = sec_cat.entries.iter().find(|e| sec_cat.primary(e) == ":esc").unwrap();
+        assert_eq!(esc_ent.body.len, 0);
+        assert_eq!(&*sec_cat.expand_ephemeral(esc_ent), "😀 A😀B");
+        let trigless = sec_cat.entries.iter().find(|e| sec_cat.primary(e).is_empty()).unwrap();
+        assert_eq!(&*sec_cat.expand_ephemeral(trigless), "SYNTH_NON_LIVE_TEST_VAL");
 
         let mut hits = Vec::new();
-        rank_entries(&adv_cat, "eu-west-2", &mut hits);
+        rank_entries(&sec_cat, "ap-northeast-1", &mut hits);
         assert_eq!(hits.len(), 1);
-        assert_eq!(adv_cat.primary(&adv_cat.entries[hits[0].idx]), ":fl");
-        rank_entries(&adv_cat, "ap-northeast-1", &mut hits);
-        assert_eq!(hits.len(), 1);
-        assert!(adv_cat.entries[hits[0].idx].is_secret());
+        assert!(sec_cat.entries[hits[0].idx].is_secret());
 
-        fs::write(td.join("broken.yml"), "matches:\n  - trigger: \"unclosed\n").unwrap();
-        let err_cat = test_load_dir(&td);
-        assert_eq!(err_cat.errors.len(), 1, "broken YAML file MUST record loud diagnostic in cat.errors");
-        let _ = fs::remove_file(td.join("broken.yml"));
-
+        fs::write(&sec_path, "matches:\n  - trigger: \"unclosed\n").unwrap();
+        let mut berrs = Vec::new();
+        let _ = sec_src.load(&mut berrs);
+        assert_eq!(berrs.len(), 1, "broken SOPS YAML MUST record loud error");
         let bomb = format!("{}{}", "{\"a\":".repeat(30), "}".repeat(30));
-        fs::write(td.join("user.yml"), &bomb).unwrap();
-        let yaml_src = YamlPromptSource::new(td.clone());
-        let bomb_req = UpsertPrompt {
-            id: None,
-            title: String::new(),
-            triggers: vec![":new2".into()],
-            replace: "v".into(),
-            tags: Vec::new(),
-            word: false,
-            propagate_case: false,
-        };
-        assert!(yaml_src.upsert(&bomb_req).is_err(), "depth bomb must fail closed");
-        assert!(yaml_src.delete("yaml:user.yml:0").is_err(), "delete on depth bomb must fail closed");
-        assert_eq!(fs::read_to_string(td.join("user.yml")).unwrap(), bomb);
+        assert!(catalog::parse_yaml_node(&bomb).is_err(), "depth bomb must fail closed");
         let _ = fs::remove_dir_all(&td);
-        println!("PASS: YAML 1.2 + RFC 8259 surrogates + W4A..W4E + $|$ cursor + >64-char M1 search + loud error refusals");
+        println!("PASS: SOPS zero-resident-RAM + RFC 8259 surrogates + >64-char search + fail-closed YAML errors");
 
         // Real 14-prompt scaling benchmark (live PTT when available, else deterministic 14-prompt fixture)
-        let mut scale_cat = if let Ok(ptt_src) = crate::source::PttPromptSource::from_env() {
-            let empty_sec = SopsSecretSource { files: Vec::new(), scan_dir: None };
+        let mut scale_cat = if let Ok(ptt_src) = PttPromptSource::from_env() {
+            let empty_sec = SopsSecretSource { file: None };
             load_catalog_from(&ptt_src, &empty_sec)
         } else {
             Catalog::from_records(Vec::new(), Vec::new())
@@ -2693,10 +2540,6 @@ mod tests {
                     triggers: vec![format!(":m{}", i + 1)],
                     replace: ZeroStr::new(format!("Replacement body {i} with multi-word search content.")),
                     tags: vec!["loop".into(), "design".into()],
-                    word: false,
-                    left_word: false,
-                    right_word: false,
-                    propagate_case: false,
                     editable: true,
                     secret: None,
                 })
@@ -2736,8 +2579,8 @@ mod tests {
         );
 
         let fonts = FontStack::load_system()?;
-        assert!(fonts.char_step_px(16.0, 'A') > 4.0 && fonts.char_step_px(16.0, '£') > 4.0);
-        println!("PASS: Native Fontconfig + FreeType FontStack verified");
+        assert!(fonts.char_step_px(16.0, 'A') > 4.0 && fonts.char_step_px(16.0, '£') > 4.0 && fonts.char_step_px(16.0, '—') > 4.0);
+        println!("PASS: Single-face IBMPlexSans FreeType FontStack verified (0 Fontconfig)");
         Ok(())
     }
 
