@@ -1,9 +1,13 @@
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::catalog::{Catalog, YNode, ZeroStr, json_escape, parse_matches_doc, parse_yaml_node};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::catalog::{Catalog, ZeroStr, parse_matches_doc};
 
 pub struct SourceRecord {
     pub id: Option<String>,
@@ -23,16 +27,6 @@ pub struct UpsertPrompt {
     pub tags: Vec<String>,
 }
 
-/// Modular prompt storage seam (live implementation: `PttPromptSource`).
-pub trait PromptSource {
-    fn name(&self) -> &'static str;
-    fn watch_dirs(&self) -> Vec<PathBuf>;
-    fn watch_fingerprint(&self) -> u64;
-    fn load(&self, errors: &mut Vec<String>) -> Vec<SourceRecord>;
-    fn upsert(&self, req: &UpsertPrompt) -> Result<String, String>;
-    fn delete(&self, id: &str) -> Result<(), String>;
-}
-
 fn fnv1a_u64(mut h: u64, v: u64) -> u64 {
     for b in v.to_le_bytes() {
         h ^= b as u64;
@@ -44,25 +38,104 @@ fn fnv1a_u64(mut h: u64, v: u64) -> u64 {
 fn hash_file_meta(mut h: u64, path: &Path) -> u64 {
     if let Ok(m) = fs::metadata(path) {
         h = fnv1a_u64(h, m.len());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            h = fnv1a_u64(h, m.ino());
-            h = fnv1a_u64(h, m.mtime() as u64);
-            h = fnv1a_u64(h, m.mtime_nsec() as u64);
-        }
+        h = fnv1a_u64(h, m.ino());
+        h = fnv1a_u64(h, m.mtime() as u64);
+        h = fnv1a_u64(h, m.mtime_nsec() as u64);
     } else {
         h = fnv1a_u64(h, 0);
     }
     h
 }
 
-// --- PTT Prompt Backend (`tag/prompt` via `ptt sql` / `ptt write --apply`) ---
+// --- PTT Prompt Backend (`tag/prompt` via `ptt --format json sql` / `ptt write --apply`) ---
 
 pub struct PttPromptSource {
     pub ptt_bin: PathBuf,
     pub db_path: Option<PathBuf>,
     pub container_id: String,
+}
+
+#[derive(Deserialize)]
+struct PttRow {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    triggers: Value,
+    #[serde(default)]
+    replace: Option<String>,
+    #[serde(default, rename = "promptTags")]
+    prompt_tags: Value,
+}
+
+fn parse_json_str_array(v: Value) -> Vec<String> {
+    match v {
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+            .collect(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[')
+                && let Ok(inner) = serde_json::from_str::<Vec<String>>(trimmed)
+            {
+                return inner.into_iter().filter(|x| !x.is_empty()).collect();
+            }
+            if trimmed.is_empty() { Vec::new() } else { vec![trimmed.to_owned()] }
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn parse_ptt_prompt_rows(raw: &str) -> Result<Vec<SourceRecord>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<PttRow> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let replace = row.replace.unwrap_or_default();
+        if replace.is_empty() {
+            continue;
+        }
+        out.push(SourceRecord {
+            id: row.id.filter(|s| !s.is_empty()),
+            title: row.title.unwrap_or_default(),
+            triggers: parse_json_str_array(row.triggers),
+            replace: ZeroStr::new(replace),
+            tags: parse_json_str_array(row.prompt_tags),
+            editable: true,
+            secret: None,
+        });
+    }
+    Ok(out)
+}
+
+pub fn extract_written_entity_id(raw: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    fn find_in_obj(obj: &Map<String, Value>) -> Option<String> {
+        for key in ["entityId", "entity_id", "id"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                return Some(s.to_owned());
+            }
+        }
+        for key in ["operations", "results", "items"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(id) = item.as_object().and_then(find_in_obj) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        None
+    }
+    match &v {
+        Value::Object(obj) => find_in_obj(obj),
+        Value::Array(arr) => arr.iter().find_map(|item| item.as_object().and_then(find_in_obj)),
+        _ => None,
+    }
 }
 
 impl PttPromptSource {
@@ -98,6 +171,20 @@ impl PttPromptSource {
         Ok(Self { ptt_bin, db_path, container_id })
     }
 
+    pub fn name(&self) -> &'static str {
+        "ptt"
+    }
+
+    pub fn watch_fingerprint(&self) -> u64 {
+        let base = self.db_path.clone().unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".local/share/ptt/ptt.db"))
+                .unwrap_or_default()
+        });
+        let wal = PathBuf::from(format!("{}-wal", base.display()));
+        hash_file_meta(hash_file_meta(0xcbf2_9ce4_8422_2325, &base), &wal)
+    }
+
     fn run_ptt(&self, args: &[&str], stdin_data: Option<&str>) -> Result<String, String> {
         let mut cmd = Command::new(&self.ptt_bin);
         cmd.arg("--format").arg("json").args(args);
@@ -125,148 +212,8 @@ impl PttPromptSource {
         }
         String::from_utf8(out.stdout).map_err(|e| format!("ptt emitted invalid UTF-8: {e}"))
     }
-}
 
-fn parse_str_array(node: YNode) -> Vec<String> {
-    match node {
-        YNode::Seq(items) => items
-            .into_iter()
-            .filter_map(|n| match n {
-                YNode::Str(mut s) => {
-                    let v = s.take_string();
-                    (!v.is_empty()).then_some(v)
-                }
-                _ => None,
-            })
-            .collect(),
-        YNode::Str(s) => {
-            let trimmed = s.trim();
-            if trimmed.starts_with('[')
-                && let Ok(Some(inner)) = parse_yaml_node(trimmed)
-            {
-                return parse_str_array(inner);
-            }
-            if trimmed.is_empty() { Vec::new() } else { vec![trimmed.to_owned()] }
-        }
-        _ => Vec::new(),
-    }
-}
-
-pub fn parse_ptt_prompt_rows(raw: &str) -> Result<Vec<SourceRecord>, String> {
-    let Some(YNode::Seq(rows)) = parse_yaml_node(raw)? else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let YNode::Map(cols) = row else { continue };
-        let mut id: Option<String> = None;
-        let mut title = String::new();
-        let mut triggers = Vec::new();
-        let mut replace = ZeroStr::new(String::new());
-        let mut tags = Vec::new();
-        for (k, v) in cols {
-            match (&*k, v) {
-                ("id", YNode::Str(mut s)) => {
-                    let v = s.take_string();
-                    if !v.is_empty() {
-                        id = Some(v);
-                    }
-                }
-                ("title", YNode::Str(mut s)) => title = s.take_string(),
-                ("triggers", v) => triggers = parse_str_array(v),
-                ("replace", YNode::Str(s)) => replace = s,
-                ("promptTags", v) => tags = parse_str_array(v),
-                _ => {}
-            }
-        }
-        if replace.is_empty() {
-            continue;
-        }
-        out.push(SourceRecord { id, title, triggers, replace, tags, editable: true, secret: None });
-    }
-    Ok(out)
-}
-
-fn format_json_str_array(items: &[String], out: &mut String) {
-    out.push('[');
-    for (i, it) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        json_escape(it, out);
-    }
-    out.push(']');
-}
-
-pub fn extract_written_entity_id(raw: &str) -> Option<String> {
-    let Ok(Some(node)) = parse_yaml_node(raw) else { return None };
-    let find_id = |pairs: Vec<(ZeroStr, YNode)>| -> Option<String> {
-        for (k, v) in pairs {
-            match (&*k, v) {
-                ("entityId" | "entity_id" | "id", YNode::Str(mut s)) => {
-                    let id = s.take_string();
-                    if !id.is_empty() {
-                        return Some(id);
-                    }
-                }
-                ("operations" | "results" | "items", YNode::Seq(seq)) => {
-                    for item in seq {
-                        if let YNode::Map(mp) = item {
-                            for (ik, iv) in mp {
-                                if (&*ik == "entityId" || &*ik == "entity_id")
-                                    && let YNode::Str(mut s) = iv
-                                {
-                                    let id = s.take_string();
-                                    if !id.is_empty() {
-                                        return Some(id);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    };
-    match node {
-        YNode::Map(mp) => find_id(mp),
-        YNode::Seq(seq) => seq.into_iter().find_map(|item| match item {
-            YNode::Map(mp) => find_id(mp),
-            _ => None,
-        }),
-        _ => None,
-    }
-}
-
-impl PromptSource for PttPromptSource {
-    fn name(&self) -> &'static str {
-        "ptt"
-    }
-
-    fn watch_dirs(&self) -> Vec<PathBuf> {
-        if let Some(db) = &self.db_path
-            && let Some(parent) = db.parent()
-        {
-            return vec![parent.to_path_buf()];
-        }
-        std::env::var_os("HOME")
-            .map(|h| vec![PathBuf::from(h).join(".local/share/ptt")])
-            .unwrap_or_default()
-    }
-
-    fn watch_fingerprint(&self) -> u64 {
-        let base = self.db_path.clone().unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".local/share/ptt/ptt.db"))
-                .unwrap_or_default()
-        });
-        let wal = PathBuf::from(format!("{}-wal", base.display()));
-        hash_file_meta(hash_file_meta(0xcbf2_9ce4_8422_2325, &base), &wal)
-    }
-
-    fn load(&self, errors: &mut Vec<String>) -> Vec<SourceRecord> {
+    pub fn load(&self, errors: &mut Vec<String>) -> Vec<SourceRecord> {
         const SQL: &str = "SELECT id, title, triggers, replace, promptTags FROM prompt ORDER BY id";
         let raw = match self.run_ptt(&["sql", SQL], None) {
             Ok(s) => s,
@@ -284,55 +231,51 @@ impl PromptSource for PttPromptSource {
         }
     }
 
-    fn upsert(&self, req: &UpsertPrompt) -> Result<String, String> {
-        let mut payload = String::with_capacity(req.replace.len() + 256);
-        payload.push_str("[{\"op\":\"patch\",");
-        if let Some(id) = &req.id {
-            payload.push_str("\"entityId\":");
-            json_escape(id, &mut payload);
-            payload.push(',');
-        }
-        payload.push_str("\"set\":{");
+    pub fn build_upsert_payload(&self, req: &UpsertPrompt) -> String {
+        let mut set_obj = Map::new();
         if req.id.is_none() {
-            payload.push_str("\"is:tag/prompt\":0,\"in:");
-            payload.push_str(&self.container_id);
-            payload.push_str("\":true,");
+            set_obj.insert("is:tag/prompt".into(), json!(0));
+            set_obj.insert(format!("in:{}", self.container_id), json!(true));
         }
         let title_val = if req.title.trim().is_empty() {
             req.triggers.first().map(String::as_str).unwrap_or("prompt")
         } else {
             req.title.trim()
         };
-        payload.push_str("\"title\":");
-        json_escape(title_val, &mut payload);
-        payload.push_str(",\"triggers\":");
-        format_json_str_array(&req.triggers, &mut payload);
-        payload.push_str(",\"replace\":");
-        json_escape(&req.replace, &mut payload);
-        payload.push_str(",\"promptTags\":");
-        format_json_str_array(&req.tags, &mut payload);
-        payload.push_str("},\"unset\":[]}]");
+        set_obj.insert("title".into(), json!(title_val));
+        set_obj.insert("triggers".into(), json!(req.triggers));
+        set_obj.insert("replace".into(), json!(req.replace));
+        set_obj.insert("promptTags".into(), json!(req.tags));
 
+        let mut op = Map::new();
+        op.insert("op".into(), json!("patch"));
+        if let Some(id) = &req.id {
+            op.insert("entityId".into(), json!(id));
+        }
+        op.insert("set".into(), Value::Object(set_obj));
+        op.insert("unset".into(), json!([]));
+        Value::Array(vec![Value::Object(op)]).to_string()
+    }
+
+    pub fn upsert(&self, req: &UpsertPrompt) -> Result<String, String> {
+        let payload = self.build_upsert_payload(req);
         let verb = if req.id.is_some() { "update" } else { "add" };
         let msg = format!("brev: {verb} prompt {}", req.triggers.first().map(String::as_str).unwrap_or(""));
         let out = self.run_ptt(&["write", "--apply", "-", "--message", &msg], Some(&payload))?;
         Ok(req.id.clone().or_else(|| extract_written_entity_id(&out)).unwrap_or_default())
     }
 
-    fn delete(&self, id: &str) -> Result<(), String> {
+    pub fn delete(&self, id: &str) -> Result<(), String> {
         if id.is_empty() {
             return Err("missing PTT entity id".into());
         }
-        let mut payload = String::with_capacity(id.len() + 80);
-        payload.push_str("[{\"op\":\"patch\",\"entityId\":");
-        json_escape(id, &mut payload);
-        payload.push_str(",\"set\":{\"deleted\":true},\"unset\":[]}]");
+        let payload = json!([{"op": "patch", "entityId": id, "set": {"deleted": true}, "unset": []}]).to_string();
         let _ = self.run_ptt(&["write", "--apply", "-", "--message", &format!("brev: delete prompt {id}")], Some(&payload))?;
         Ok(())
     }
 }
 
-// --- Read-Only SOPS Secret File (`/run/secrets/rendered/brev_secrets.yml`, 0 resident RAM, never in PTT) ---
+// --- Read-Only SOPS Secret File (`/run/secrets/rendered/brev_secrets.yml`, 0 resident RAM, never canonicalized) ---
 
 pub struct SopsSecretSource {
     pub file: Option<PathBuf>,
@@ -348,18 +291,6 @@ impl SopsSecretSource {
         Self { file }
     }
 
-    pub fn watch_dirs(&self) -> Vec<PathBuf> {
-        let Some(f) = &self.file else { return Vec::new() };
-        let mut out = Vec::new();
-        if let Some(p) = f.parent() {
-            if let Some(gp) = p.parent() {
-                out.push(gp.to_path_buf());
-            }
-            out.push(p.to_path_buf());
-        }
-        out
-    }
-
     pub fn watch_fingerprint(&self) -> u64 {
         self.file
             .as_deref()
@@ -371,11 +302,12 @@ impl SopsSecretSource {
         if !f.exists() {
             return Vec::new();
         }
-        let real = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
-        let raw_file = match fs::read_to_string(&real) {
+        // Keep the symlink path (`f`) uncanonicalized so NixOS `/run/secrets -> /run/secrets.d/<N>`
+        // switches never leave `brev` pointing at an unlinked generation!
+        let raw_file = match fs::read_to_string(f) {
             Ok(s) => s,
             Err(e) => {
-                errors.push(format!("{}: {e}", real.display()));
+                errors.push(format!("{}: {e}", f.display()));
                 return Vec::new();
             }
         };
@@ -383,7 +315,7 @@ impl SopsSecretSource {
         let ms = match parse_matches_doc(&text, true) {
             Ok(m) => m,
             Err(e) => {
-                errors.push(format!("{}: {e}", real.display()));
+                errors.push(format!("{}: {e}", f.display()));
                 return Vec::new();
             }
         };
@@ -401,14 +333,14 @@ impl SopsSecretSource {
                     replace: ZeroStr::new(String::new()),
                     tags: m.tags,
                     editable: false,
-                    secret: Some((real.clone(), u16::try_from(ord).unwrap_or(u16::MAX))),
+                    secret: Some((f.clone(), u16::try_from(ord).unwrap_or(u16::MAX))),
                 }
             })
             .collect()
     }
 }
 
-pub fn load_catalog_from(src: &dyn PromptSource, secrets: &SopsSecretSource) -> Catalog {
+pub fn load_catalog_from(src: &PttPromptSource, secrets: &SopsSecretSource) -> Catalog {
     let mut errors = Vec::new();
     let mut records = src.load(&mut errors);
     records.extend(secrets.load(&mut errors));

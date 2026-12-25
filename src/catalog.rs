@@ -7,17 +7,11 @@ use std::ops::Deref;
 use std::path::PathBuf;
 
 use saphyr_parser::{Event, Parser, ScalarStyle, StrInput};
+use zeroize::Zeroize;
 
-use crate::automaton::signature_u64;
 use crate::source::SourceRecord;
 
-unsafe extern "C" {
-    fn br_strftime_now(fmt: *const i8, out: *mut i8, cap: usize) -> usize;
-    fn br_bzero(ptr: *mut u8, len: usize);
-}
-
-/// RAII string buffer that wipes its entire backing heap allocation via `explicit_bzero` on drop.
-/// Deliberately omits `Debug` and `Display` so secret buffers cannot be accidentally logged.
+/// RAII string buffer wiped via `zeroize` on drop; omits `Debug`/`Display` so secrets cannot be accidentally logged.
 pub struct ZeroStr(String);
 
 impl ZeroStr {
@@ -48,60 +42,54 @@ impl Deref for ZeroStr {
 
 impl Drop for ZeroStr {
     fn drop(&mut self) {
-        unsafe {
-            let v = self.0.as_mut_vec();
-            let cap = v.capacity();
-            if cap > 0 {
-                br_bzero(v.as_mut_ptr(), cap);
-            }
-        }
+        self.0.zeroize();
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Span {
-    pub off: u32,
-    pub len: u32,
-}
-
-pub const ENTRY_USER: u8 = 1 << 0;
-pub const ENTRY_SECRET: u8 = 1 << 1;
-
-/// Flat `Copy` catalog row (`0` heap pointers; secrets hold `0` replacement bytes in `arena` at rest).
-#[derive(Clone, Copy, Debug)]
+/// Catalog row (zero `unsafe` arena indexing; secrets hold `0` replacement bytes in RAM at rest).
+#[derive(Clone, Debug)]
 pub struct Entry {
-    pub id: Span,
-    pub trig_start: u32,
-    pub trig_count: u16,
-    pub tag_start: u32,
-    pub tag_count: u16,
-    pub secret_file: u16,
-    pub secret_ordinal: u16,
-    pub flags: u8,
-    pub disp_trig: Span,
-    pub summary: Span,
-    pub body: Span,
-    pub sig: u64,
+    pub id: String,
+    pub triggers: Vec<String>,
+    pub tags: Vec<String>,
+    pub disp_trig: String,
+    pub summary: String,
+    pub body: String,
+    pub editable: bool,
+    pub secret: Option<(PathBuf, u16)>,
 }
 
 impl Entry {
     #[inline]
-    pub fn is_editable(self) -> bool {
-        (self.flags & ENTRY_USER) != 0 && !self.is_secret()
+    pub fn is_editable(&self) -> bool {
+        self.editable && self.secret.is_none()
     }
     #[inline]
-    pub fn is_secret(self) -> bool {
-        (self.flags & ENTRY_SECRET) != 0
+    pub fn is_secret(&self) -> bool {
+        self.secret.is_some()
+    }
+    #[inline]
+    pub fn primary(&self) -> &str {
+        self.triggers.first().map_or("", String::as_str)
     }
 }
 
 pub struct Catalog {
-    arena: Vec<u8>,
-    pub trigs: Vec<Span>,
-    pub tags: Vec<Span>,
-    pub secret_files: Vec<PathBuf>,
     pub entries: Vec<Entry>,
     pub errors: Vec<String>,
+}
+
+fn strftime_now(fmt: &str) -> Option<String> {
+    let cfmt = CString::new(fmt).ok()?;
+    let mut now: libc::time_t = 0;
+    let mut lt: libc::tm = unsafe { std::mem::zeroed() };
+    let mut buf = [0u8; 128];
+    let n = unsafe {
+        libc::time(&mut now);
+        libc::localtime_r(&now, &mut lt);
+        libc::strftime(buf.as_mut_ptr().cast(), buf.len(), cfmt.as_ptr(), &lt)
+    };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
 fn expand_inline_dates(src: &str) -> Option<String> {
@@ -120,20 +108,12 @@ fn expand_inline_dates(src: &str) -> Option<String> {
             break;
         };
         let fmt = &after[..end];
-        let mut expanded = false;
         if !fmt.is_empty()
-            && let Ok(cfmt) = CString::new(fmt)
+            && let Some(val) = strftime_now(fmt)
         {
-            let mut buf = [0i8; 128];
-            let n = unsafe { br_strftime_now(cfmt.as_ptr(), buf.as_mut_ptr(), buf.len()) };
-            if n > 0 {
-                let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
-                out.push_str(&String::from_utf8_lossy(bytes));
-                expanded = true;
-                changed = true;
-            }
-        }
-        if !expanded {
+            out.push_str(&val);
+            changed = true;
+        } else {
             out.push_str(&rest[pos..pos + 7 + end + 2]);
         }
         rest = &after[end + 2..];
@@ -143,39 +123,6 @@ fn expand_inline_dates(src: &str) -> Option<String> {
 }
 
 impl Catalog {
-    fn push_str(&mut self, s: &str) -> Span {
-        let off = u32::try_from(self.arena.len()).expect("catalog arena exceeded 4 GiB");
-        let len = u32::try_from(s.len()).expect("catalog string exceeded 4 GiB");
-        self.arena.extend_from_slice(s.as_bytes());
-        Span { off, len }
-    }
-    #[inline]
-    pub fn bytes(&self, sp: Span) -> &[u8] {
-        &self.arena[sp.off as usize..(sp.off + sp.len) as usize]
-    }
-    #[inline]
-    pub fn str(&self, sp: Span) -> &str {
-        unsafe { std::str::from_utf8_unchecked(self.bytes(sp)) }
-    }
-    #[inline]
-    pub fn entry_id(&self, e: &Entry) -> &str {
-        self.str(e.id)
-    }
-    #[inline]
-    pub fn entry_trigs(&self, e: &Entry) -> &[Span] {
-        let s = e.trig_start as usize;
-        &self.trigs[s..s + e.trig_count as usize]
-    }
-    #[inline]
-    pub fn entry_tags(&self, e: &Entry) -> &[Span] {
-        let s = e.tag_start as usize;
-        &self.tags[s..s + e.tag_count as usize]
-    }
-    #[inline]
-    pub fn primary<'a>(&'a self, e: &Entry) -> &'a str {
-        self.entry_trigs(e).first().map_or("", |&sp| self.str(sp))
-    }
-
     pub fn from_records(mut records: Vec<SourceRecord>, errors: Vec<String>) -> Self {
         records.sort_by(|a, b| {
             let ka = a
@@ -191,139 +138,86 @@ impl Catalog {
             ka.cmp(&kb)
         });
 
-        let mut cat = Catalog {
-            arena: Vec::with_capacity(8192),
-            trigs: Vec::with_capacity(records.len() * 2),
-            tags: Vec::with_capacity(records.len() * 2),
-            secret_files: Vec::new(),
-            entries: Vec::with_capacity(records.len()),
-            errors,
-        };
-
-        for rec in records {
+        let mut entries = Vec::with_capacity(records.len());
+        for mut rec in records {
             let is_secret = rec.secret.is_some();
             if !is_secret && rec.replace.is_empty() {
                 continue;
             }
-            let (sec_idx, sec_ord) = if let Some((path, ord)) = rec.secret {
-                let idx = if let Some(pos) = cat.secret_files.iter().position(|p| p == &path) {
-                    u16::try_from(pos).expect("too many secret files")
-                } else {
-                    let i = u16::try_from(cat.secret_files.len()).expect("too many secret files");
-                    cat.secret_files.push(path);
-                    i
-                };
-                (idx, ord)
-            } else {
-                (0, 0)
-            };
-
-            let id_sp = rec.id.as_deref().map_or(Span::default(), |s| cat.push_str(s));
-
-            let trig_start = u32::try_from(cat.trigs.len()).expect("too many triggers");
-            let trig_count = u16::try_from(rec.triggers.len()).unwrap_or(u16::MAX);
             let mut seen_t = HashSet::new();
             let mut disp_parts: Vec<&str> = Vec::new();
-            for t in rec.triggers.iter().take(trig_count as usize) {
-                let sp = cat.push_str(t);
-                cat.trigs.push(sp);
+            for t in &rec.triggers {
                 if seen_t.insert(t.to_ascii_lowercase()) {
                     disp_parts.push(t.as_str());
                 }
             }
-            let disp_trig = if disp_parts.len() == 1 && trig_count > 0 {
-                cat.trigs[trig_start as usize]
-            } else if disp_parts.is_empty() {
-                cat.push_str("·")
+            let disp_trig = if disp_parts.is_empty() {
+                "·".into()
             } else {
-                cat.push_str(&disp_parts.join(", "))
+                disp_parts.join(", ")
             };
 
-            let tag_start = u32::try_from(cat.tags.len()).expect("too many tags");
-            let mut clean_tags: Vec<String> = Vec::new();
+            let mut tags = Vec::new();
             let mut seen_tag = HashSet::new();
             for raw_tag in &rec.tags {
                 let t = raw_tag.trim().trim_start_matches('#');
                 if !t.is_empty() && seen_tag.insert(t.to_ascii_lowercase()) {
-                    clean_tags.push(t.to_owned());
+                    tags.push(t.to_owned());
                 }
-            }
-            let tag_count = u16::try_from(clean_tags.len()).unwrap_or(u16::MAX);
-            for t in clean_tags.iter().take(tag_count as usize) {
-                let sp = cat.push_str(t);
-                cat.tags.push(sp);
             }
 
             let lbl = collapse_ws(&rec.title);
             let lbl_clean = lbl.strip_suffix('.').unwrap_or(&lbl);
-            let tags_joined = clean_tags.join(" ");
-
-            let (summary, body, sig) = if is_secret {
-                let sum_str = if lbl_clean.is_empty() {
-                    "Secret snippet (zero-resident-RAM, zero-clipboard expansion)"
+            let (summary, body) = if is_secret {
+                let s = if lbl_clean.is_empty() {
+                    "Secret snippet (zero-resident-RAM, zero-clipboard expansion)".into()
                 } else {
-                    lbl_clean
+                    lbl_clean.to_owned()
                 };
-                let trig_joined = rec.triggers.join(" ");
-                let sig = signature_u64(&[trig_joined.as_str(), tags_joined.as_str(), sum_str]);
-                (cat.push_str(sum_str), Span::default(), sig)
+                (s, String::new())
             } else {
-                let body_sp = cat.push_str(&rec.replace);
-                let sum_sp = if !lbl_clean.is_empty() {
-                    cat.push_str(lbl_clean)
+                let body = rec.replace.take_string();
+                let sum = if !lbl_clean.is_empty() {
+                    lbl_clean.to_owned()
                 } else {
-                    let flat = collapse_ws(&rec.replace);
-                    let capped: String = flat.chars().take(160).collect();
-                    if capped == *rec.replace { body_sp } else { cat.push_str(&capped) }
+                    collapse_ws(&body).chars().take(160).collect()
                 };
-                let trig_joined = rec.triggers.join(" ");
-                let sig = signature_u64(&[trig_joined.as_str(), tags_joined.as_str(), lbl.as_str(), &rec.replace]);
-                (sum_sp, body_sp, sig)
+                (sum, body)
             };
 
-            let flags = (if rec.editable && !is_secret { ENTRY_USER } else { 0 })
-                | (if is_secret { ENTRY_SECRET } else { 0 });
-
-            cat.entries.push(Entry {
-                id: id_sp,
-                trig_start,
-                trig_count,
-                tag_start,
-                tag_count,
-                secret_file: sec_idx,
-                secret_ordinal: sec_ord,
-                flags,
+            entries.push(Entry {
+                id: rec.id.unwrap_or_default(),
+                triggers: rec.triggers,
+                tags,
                 disp_trig,
                 summary,
                 body,
-                sig,
+                editable: rec.editable && !is_secret,
+                secret: rec.secret,
             });
         }
-        cat
+        Self { entries, errors }
     }
 
-    pub fn expand_ephemeral(&self, e: &Entry) -> ZeroStr {
-        let cur = if e.is_secret() {
-            let Some(path) = self.secret_files.get(e.secret_file as usize) else {
-                return ZeroStr::new(String::new());
-            };
-            let raw = ZeroStr::new(fs::read_to_string(path).unwrap_or_default());
-            if let Ok(mut ms) = parse_matches_doc(&raw, false)
-                && let Some(m) = ms.get_mut(e.secret_ordinal as usize)
-            {
-                ZeroStr::new(m.replace.take_string())
-            } else {
-                ZeroStr::new(String::new())
-            }
+    /// Reads secrets ephemerally from the uncanonicalized `/run/secrets/...` symlink path so NixOS switch
+    /// symlink flips never break secrets with `ENOENT`. Returns `Err` rather than silently expanding `""`.
+    pub fn expand_ephemeral(&self, e: &Entry) -> Result<ZeroStr, String> {
+        let cur = if let Some((path, ord)) = &e.secret {
+            let raw_str = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+            let raw = ZeroStr::new(raw_str);
+            let mut ms = parse_matches_doc(&raw, false)?;
+            let m = ms
+                .get_mut(*ord as usize)
+                .ok_or_else(|| format!("{}: secret ordinal {} missing", path.display(), ord))?;
+            ZeroStr::new(m.replace.take_string())
         } else {
-            ZeroStr::new(self.str(e.body).to_owned())
+            ZeroStr::new(e.body.clone())
         };
 
-        if let Some(inlined) = expand_inline_dates(&cur) {
-            ZeroStr::new(inlined)
-        } else {
-            cur
-        }
+        Ok(match expand_inline_dates(&cur) {
+            Some(inlined) => ZeroStr::new(inlined),
+            None => cur,
+        })
     }
 }
 
@@ -338,7 +232,7 @@ pub fn collapse_ws(s: &str) -> String {
     out
 }
 
-// --- Zeroizing Streaming YAML 1.2 + JSON Loader (`saphyr-parser`) ---
+// --- Zeroizing Streaming YAML 1.2 Loader (strictly for `/run/secrets/rendered/brev_secrets.yml`) ---
 
 const MAX_DEPTH: usize = 24;
 
@@ -350,40 +244,7 @@ pub struct ParsedMatch {
     pub has_replace: bool,
 }
 
-fn normalize_json_surrogates(raw: &str) -> Option<ZeroStr> {
-    if !raw.contains("\\uD") && !raw.contains("\\ud") {
-        return None;
-    }
-    let b = raw.as_bytes();
-    let mut out = String::with_capacity(b.len());
-    let mut i = 0usize;
-    while i < b.len() {
-        if i + 12 <= b.len()
-            && b[i] == b'\\'
-            && b[i + 1] == b'u'
-            && b[i + 6] == b'\\'
-            && b[i + 7] == b'u'
-            && let Ok(h_str) = std::str::from_utf8(&b[i + 2..i + 6])
-            && let Ok(l_str) = std::str::from_utf8(&b[i + 8..i + 12])
-            && let (Ok(hi), Ok(lo)) = (u32::from_str_radix(h_str, 16), u32::from_str_radix(l_str, 16))
-            && (0xD800..=0xDBFF).contains(&hi)
-            && (0xDC00..=0xDFFF).contains(&lo)
-        {
-            let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
-            out.push_str(&format!("\\U{cp:08X}"));
-            i += 12;
-            continue;
-        }
-        let Some(ch) = raw[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Some(ZeroStr::new(out))
-}
-
-pub enum YNode {
+enum YNode {
     Null,
     Str(ZeroStr),
     Seq(Vec<YNode>),
@@ -420,9 +281,7 @@ fn next_node<'a>(
                 loop {
                     match it.peek() {
                         None => return Err("Unexpected EOF in YAML sequence".into()),
-                        Some(Err(_)) => {
-                            return Err(it.next().unwrap().unwrap_err().to_string());
-                        }
+                        Some(Err(_)) => return Err(it.next().unwrap().unwrap_err().to_string()),
                         Some(Ok((Event::SequenceEnd, _))) => {
                             let _ = it.next();
                             break;
@@ -443,9 +302,7 @@ fn next_node<'a>(
                 loop {
                     match it.peek() {
                         None => return Err("Unexpected EOF in YAML mapping".into()),
-                        Some(Err(_)) => {
-                            return Err(it.next().unwrap().unwrap_err().to_string());
-                        }
+                        Some(Err(_)) => return Err(it.next().unwrap().unwrap_err().to_string()),
                         Some(Ok((Event::MappingEnd, _))) => {
                             let _ = it.next();
                             break;
@@ -476,23 +333,11 @@ fn next_node<'a>(
     Ok(None)
 }
 
-pub fn parse_yaml_node(raw: &str) -> Result<Option<YNode>, String> {
-    if raw.trim().is_empty() {
-        return Ok(None);
-    }
-    let folded = normalize_json_surrogates(raw);
-    let src: &str = folded.as_deref().unwrap_or(raw);
-    let mut parser = Parser::new_from_str(src).peekable();
-    next_node(&mut parser, false, false, 0)
-}
-
 pub fn parse_matches_doc(raw: &str, skip_replace: bool) -> Result<Vec<ParsedMatch>, String> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let folded = normalize_json_surrogates(raw);
-    let src: &str = folded.as_deref().unwrap_or(raw);
-    let mut parser = Parser::new_from_str(src).peekable();
+    let mut parser = Parser::new_from_str(raw).peekable();
     let mut out = Vec::new();
 
     while let Some(doc) = next_node(&mut parser, skip_replace, false, 0)? {
@@ -547,22 +392,6 @@ pub fn parse_matches_doc(raw: &str, skip_replace: bool) -> Result<Vec<ParsedMatc
         }
     }
     Ok(out)
-}
-
-pub fn json_escape(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 pub fn parse_triggers_input(

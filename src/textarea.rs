@@ -238,8 +238,8 @@ impl TextArea {
 
     pub fn insert_str(&mut self, s: &str) {
         self.delete_selection();
-        let clean = if s.contains('\r') {
-            std::borrow::Cow::Owned(s.replace('\r', ""))
+        let clean = if s.contains('\r') || s.contains('\t') {
+            std::borrow::Cow::Owned(s.replace('\r', "").replace('\t', "    "))
         } else {
             std::borrow::Cow::Borrowed(s)
         };

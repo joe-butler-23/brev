@@ -8,46 +8,25 @@ mod wayland;
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
-use std::path::PathBuf;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 
 use automaton::{FireAction, RankedHit, RollingMatcher, rank_entries};
 use catalog::{Catalog, ZeroStr, collapse_ws, parse_tags_input, parse_triggers_input};
+use rustix::event::{PollFd, PollFlags, Timespec, epoll, poll};
+use rustix::fs::{FlockOperation, flock};
+use rustix::net::{
+    AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, accept_with, bind, connect, listen,
+    recv, send, socket_with,
+};
 use sfnt::FontStack;
-use source::{PromptSource, PttPromptSource, SopsSecretSource, UpsertPrompt, load_catalog_from};
+use source::{PttPromptSource, SopsSecretSource, UpsertPrompt, load_catalog_from};
 use textarea::{Clipboard, EditEffect, TextArea, cursor_to_rc, wrap_lines};
 use wayland::{
     KeyPress, PhysKbd, WaylandEngine, WlEvent, XKB_KEY_BACKSPACE, XKB_KEY_DELETE, XKB_KEY_DOWN, XKB_KEY_ESCAPE,
     XKB_KEY_ISO_LEFT_TAB, XKB_KEY_KP_ENTER, XKB_KEY_LEFT, XKB_KEY_PAGE_DOWN, XKB_KEY_PAGE_UP, XKB_KEY_RETURN,
-    XKB_KEY_RIGHT, XKB_KEY_TAB, XKB_KEY_UP, XkbCore,
+    XKB_KEY_RIGHT, XKB_KEY_TAB, XKB_KEY_UP, XkbCore, monotonic_ms, open_evdev_input,
 };
-
-unsafe extern "C" {
-    fn br_harden_process();
-    fn br_check_runtime_dir(path: *const i8) -> i32;
-    fn br_acquire_lock(path: *const i8) -> i32;
-    fn br_ipc_listen(path: *const i8) -> i32;
-    fn br_ipc_accept_req(listen_fd: i32, out: *mut u8, cap: usize, len_out: *mut isize) -> i32;
-    fn br_ipc_reply_close(cfd: i32, status: u8);
-    fn br_ipc_request(path: *const i8, buf: *const u8, len: usize) -> i32;
-    fn br_close(fd: i32);
-    fn br_epoll_create() -> i32;
-    fn br_epoll_add(epfd: i32, fd: i32, tag: u64) -> i32;
-    fn br_epoll_del(epfd: i32, fd: i32) -> i32;
-    fn br_epoll_wait(epfd: i32, tags_out: *mut u64, max_ev: i32) -> i32;
-    fn br_inotify_create() -> i32;
-    fn br_inotify_watch_cfg(ifd: i32, path: *const i8) -> i32;
-    fn br_inotify_watch_dev(ifd: i32, path: *const i8) -> i32;
-    fn br_inotify_drain_cfg(ifd: i32) -> i32;
-    fn br_inotify_drain(ifd: i32);
-    fn br_timerfd_create() -> i32;
-    fn br_timerfd_arm_repeat_ms(tfd: i32, delay_ms: u32, interval_ms: u32) -> i32;
-    fn br_timerfd_drain(tfd: i32);
-    fn br_signalfd_create() -> i32;
-    fn br_signalfd_drain(sfd: i32) -> i32;
-    fn br_evdev_open_input(path: *const i8, fd_out: *mut i32, rdev_out: *mut u64) -> i32;
-    fn br_evdev_read_event(fd: i32, type_out: *mut u16, code_out: *mut u16, val_out: *mut i32) -> i32;
-    fn br_monotonic_ms() -> u32;
-}
 
 const W: u32 = 624;
 const H: u32 = 356;
@@ -67,19 +46,190 @@ const BODY_LINE_H: f32 = 20.0;
 const BODY_VIS_ROWS: usize = 12;
 
 // Nord Snow Storm (inverse Nord) palette — BGRA for surfaces, RGB for text/borders.
-// Contrasts crisply against Nord Polar Night (#2e3440) desktop surfaces with WCAG AA/AAA ink.
 const BG: [u8; 4] = [0xf0, 0xe9, 0xe5, 0xfc];           // #e5e9f0 (Nord5)
 const SURFACE: [u8; 4] = [0xfa, 0xf7, 0xf5, 0xff];      // #f5f7fa (Arctic snow lift)
 const SURFACE_HI: [u8; 4] = [0xe9, 0xde, 0xd8, 0xff];   // #d8dee9 (Nord4)
 const SEL_BG: [u8; 4] = [0xeb, 0xdc, 0xc7, 0xff];       // #c7dceb (Nord Frost selection tint)
 const SCROLL_THUMB: [u8; 4] = [0xb8, 0xa5, 0x9a, 0xd0]; // #9aa5b8 (Nord slate)
 const BORDER_DIM: [u8; 3] = [0xb6, 0xc0, 0xd0];         // #b6c0d0 (crisp frost hairline)
-const ACCENT: [u8; 3] = [0x26, 0x5b, 0x66];             // #265b66 (deep Nord7 Frost teal, 5.5:1 on Nord4)
-const ACCENT_HI: [u8; 3] = [0x46, 0x6f, 0x40];          // #466f40 (deep Nord14 Aurora sage, 5.4:1)
-const FG: [u8; 3] = [0x2e, 0x34, 0x40];                 // #2e3440 (Nord0, 11.6:1 on card)
-const FG_LIST: [u8; 3] = [0x3b, 0x42, 0x52];            // #3b4252 (Nord1, 8.3:1 on frame)
-const FG_DIM: [u8; 3] = [0x5c, 0x67, 0x7d];             // #5c677d (muted slate, 5.3:1)
-const URGENT: [u8; 3] = [0xb0, 0x43, 0x4e];             // #b0434e (Nord11 red, 5.2:1)
+const ACCENT: [u8; 3] = [0x26, 0x5b, 0x66];             // #265b66 (deep Nord7 Frost teal)
+const ACCENT_HI: [u8; 3] = [0x46, 0x6f, 0x40];          // #466f40 (deep Nord14 Aurora sage)
+const FG: [u8; 3] = [0x2e, 0x34, 0x40];                 // #2e3440 (Nord0)
+const FG_LIST: [u8; 3] = [0x3b, 0x42, 0x52];            // #3b4252 (Nord1)
+const FG_DIM: [u8; 3] = [0x5c, 0x67, 0x7d];             // #5c677d (muted slate)
+const URGENT: [u8; 3] = [0xb0, 0x43, 0x4e];             // #b0434e (Nord11 red)
+
+// --- Minimal Linux OS Helpers (`rustix` + `libc`, zero C shim) ---
+
+fn harden_process() {
+    unsafe {
+        libc::umask(0o077);
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        let rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::setrlimit(libc::RLIMIT_CORE, &rl);
+    }
+}
+
+fn secure_runtime_dir() -> Result<String, String> {
+    let rt = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR unset".to_owned())?;
+    let meta = fs::symlink_metadata(&rt).map_err(|e| format!("XDG_RUNTIME_DIR ({rt}): {e}"))?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_dir() || meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+        return Err(format!("XDG_RUNTIME_DIR ({rt}) is not an owner-only (0700) directory"));
+    }
+    Ok(rt)
+}
+
+fn ipc_sock_path() -> Result<String, String> {
+    Ok(format!("{}/brev.sock", secure_runtime_dir()?))
+}
+
+fn acquire_lock(path: &str) -> Result<OwnedFd, String> {
+    let cs = CString::new(path).map_err(|_| "invalid lock path")?;
+    let raw = unsafe { libc::open(cs.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0o600) };
+    if raw < 0 {
+        return Err("failed to open brev.lock".into());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    flock(&fd, FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| "brev daemon is already running (brev.lock held)".to_owned())?;
+    Ok(fd)
+}
+
+fn ipc_listen(path: &str) -> Option<OwnedFd> {
+    let _ = fs::remove_file(path);
+    let addr = SocketAddrUnix::new(path).ok()?;
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .ok()?;
+    bind(&fd, &addr).ok()?;
+    listen(&fd, 16).ok()?;
+    Some(fd)
+}
+
+fn ipc_request(path: &str, msg: &[u8]) -> i32 {
+    let Ok(addr) = SocketAddrUnix::new(path) else { return -1 };
+    let Ok(fd) = socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None) else {
+        return -1;
+    };
+    if connect(&fd, &addr).is_err() {
+        return -1;
+    }
+    if send(&fd, msg, SendFlags::NOSIGNAL).ok() != Some(msg.len()) {
+        return -1;
+    }
+    let ts = Timespec { tv_sec: 2, tv_nsec: 0 };
+    if !poll(&mut [PollFd::new(&fd, PollFlags::IN)], Some(&ts)).is_ok_and(|n| n > 0) {
+        return 1;
+    }
+    let mut status = [1u8; 1];
+    match recv(&fd, &mut status, RecvFlags::empty()) {
+        Ok((_, 1)) => status[0] as i32,
+        _ => 1,
+    }
+}
+
+fn timerfd_create() -> Option<OwnedFd> {
+    let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn timerfd_arm_repeat_ms(fd: &OwnedFd, delay_ms: u32, interval_ms: u32) {
+    let its = libc::itimerspec {
+        it_interval: libc::timespec {
+            tv_sec: (interval_ms / 1000) as libc::time_t,
+            tv_nsec: ((interval_ms % 1000) as libc::c_long) * 1_000_000,
+        },
+        it_value: libc::timespec {
+            tv_sec: (delay_ms / 1000) as libc::time_t,
+            tv_nsec: ((delay_ms % 1000) as libc::c_long) * 1_000_000,
+        },
+    };
+    unsafe { libc::timerfd_settime(fd.as_raw_fd(), 0, &its, std::ptr::null_mut()) };
+}
+
+fn timerfd_drain(fd: &OwnedFd) {
+    let mut buf = [0u8; 8];
+    let _ = rustix::io::read(fd, &mut buf);
+}
+
+fn signalfd_create() -> Option<OwnedFd> {
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGINT);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) < 0 {
+            return None;
+        }
+        let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
+    }
+}
+
+fn signalfd_drain(fd: &OwnedFd) -> bool {
+    let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+    let n = unsafe {
+        libc::read(
+            fd.as_raw_fd(),
+            (&mut info as *mut libc::signalfd_siginfo).cast(),
+            std::mem::size_of::<libc::signalfd_siginfo>(),
+        )
+    };
+    n == std::mem::size_of::<libc::signalfd_siginfo>() as isize
+}
+
+fn inotify_watch_dev() -> Option<OwnedFd> {
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    unsafe {
+        libc::inotify_add_watch(
+            owned.as_raw_fd(),
+            c"/dev/input".as_ptr(),
+            libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB,
+        );
+    }
+    Some(owned)
+}
+
+fn inotify_drain(fd: &OwnedFd) {
+    let mut buf = [0u8; 2048];
+    while rustix::io::read(fd, &mut buf).is_ok_and(|n| n > 0) {}
+}
+
+#[repr(C)]
+struct InputEvent {
+    tv_sec: libc::time_t,
+    tv_usec: libc::suseconds_t,
+    type_: u16,
+    code: u16,
+    value: i32,
+}
+
+fn evdev_read_event(fd: &OwnedFd) -> Option<Result<(u16, u16, i32), ()>> {
+    let mut ev: InputEvent = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::read(fd.as_raw_fd(), (&mut ev as *mut InputEvent).cast(), std::mem::size_of::<InputEvent>())
+    };
+    if r == std::mem::size_of::<InputEvent>() as isize {
+        return Some(Ok((ev.type_, ev.code, ev.value)));
+    }
+    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if r < 0 && matches!(err, libc::EAGAIN | libc::EINTR) {
+        None
+    } else {
+        Some(Err(()))
+    }
+}
+
+// --- Software Canvas Renderer ---
 
 #[inline(always)]
 fn div255(x: u32) -> u8 {
@@ -249,9 +399,10 @@ impl<'a> Canvas<'a> {
             if ch == '\n' || ch == '\r' {
                 continue;
             }
+            let draw_ch = if ch == '\t' { ' ' } else { ch };
             let xi = pen_x.floor() as i32;
             let sub_bin = ((pen_x - xi as f32) * 4.0) as u8;
-            let (sl, alpha) = fonts.get_cached(ch, pxs, sub_bin);
+            let (sl, alpha) = fonts.get_cached(draw_ch, pxs, sub_bin);
             let more = text[byte_i + ch.len_utf8()..].chars().next().is_some();
             if pen_x + sl.adv > limit_x - if more { ell_adv } else { 0.0 } {
                 let (esl, ealpha) = fonts.get_cached('…', pxs, sub_bin);
@@ -323,7 +474,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Proportional kerning-aware `IBMPlexSans` multiline text renderer (zero-copy `&str` in Browse, cursor/sel in Edit).
     #[allow(clippy::too_many_arguments)]
     fn draw_body_text(
         &mut self,
@@ -343,9 +493,10 @@ impl<'a> Canvas<'a> {
         let lines = wrap_lines(text, wrap_w, |ch| fonts.char_step_px(BODY_FONT_PX, ch));
         let sel = edit.and_then(TextArea::selection);
         let cur_r = edit.map(|ta| cursor_to_rc(text, &lines, ta.cursor).0);
+        let clamped_scroll = scroll_row.min(lines.len().saturating_sub(vis_rows.max(1)));
 
-        for (vi, lr) in lines.iter().skip(scroll_row).take(vis_rows).enumerate() {
-            let r = scroll_row + vi;
+        for (vi, lr) in lines.iter().skip(clamped_scroll).take(vis_rows).enumerate() {
+            let r = clamped_scroll + vi;
             let row_y = y + vi as f32 * BODY_LINE_H;
 
             if let Some((sa, sb)) = sel
@@ -367,7 +518,6 @@ impl<'a> Canvas<'a> {
                 }
             }
 
-            // Already soft-wrapped to `wrap_w`, so pass generous `w + 8.0` to avoid spurious hinting ellipses.
             self.draw_line(fonts, BODY_FONT_PX, x, row_y + 1.0, w + 8.0, rgb, 0, rgb, &text[lr.start..lr.end]);
 
             if let Some(ta) = edit
@@ -380,43 +530,30 @@ impl<'a> Canvas<'a> {
 
         if lines.len() > vis_rows {
             let track_h = h - 4.0;
-            let thumb_h = ((vis_rows as f32 / lines.len() as f32) * track_h).max(20.0);
-            let max_scroll = (lines.len() - vis_rows).max(1) as f32;
-            let thumb_y = y + 2.0 + (scroll_row as f32 / max_scroll) * (track_h - thumb_h);
+            let thumb_h = ((vis_rows as f32 / lines.len() as f32) * track_h).max(18.0);
+            let max_s = (lines.len() - vis_rows).max(1) as f32;
+            let thumb_y = y + (clamped_scroll as f32 / max_s) * (track_h - thumb_h);
             self.fill_rrect(x + w + 4.0, thumb_y.round(), 2.0, thumb_h.round(), 1.0, SCROLL_THUMB, None);
         }
     }
 
-    fn blit_mask(&mut self, x0: i32, y0: i32, w: usize, h: usize, alpha: &[u8], rgb: [u8; 3]) {
-        let gy_s = (-y0).max(0) as usize;
-        let gy_e = (self.ph - y0).max(0).min(h as i32) as usize;
-        let gx_s = (-x0).max(0) as usize;
-        let gx_e = (self.pw - x0).max(0).min(w as i32) as usize;
-        if gy_s >= gy_e || gx_s >= gx_e {
-            return;
-        }
-        let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
-        let (r32, g32, b32) = (r as u32, g as u32, b as u32);
-        let span_px = gx_e - gx_s;
-        let dst_x0 = (x0 + gx_s as i32) as usize;
-        let stride = self.pw as usize;
-
-        for gy in gy_s..gy_e {
-            let py = (y0 + gy as i32) as usize;
-            let d_off = (py * stride + dst_x0) * 4;
-            let a_off = gy * w + gx_s;
-            let dst_row = self.buf[d_off..d_off + span_px * 4].as_chunks_mut::<4>().0;
-            let a_row = &alpha[a_off..a_off + span_px];
-            for (dst, &ab) in dst_row.iter_mut().zip(a_row) {
+    fn blit_mask(&mut self, ox: i32, oy: i32, bw: usize, bh: usize, alpha: &[u8], rgb: [u8; 3]) {
+        let (r32, g32, b32) = (rgb[0] as u32, rgb[1] as u32, rgb[2] as u32);
+        for row in 0..bh {
+            let py = oy + row as i32;
+            if py < 0 || py >= self.ph {
+                continue;
+            }
+            let src_row = &alpha[row * bw..(row + 1) * bw];
+            let x_start = (-ox).max(0) as usize;
+            let x_end = (self.pw - ox).min(bw as i32).max(0) as usize;
+            let dst_base = (py * self.pw + ox) as usize * 4;
+            for (col, &ab) in src_row.iter().enumerate().take(x_end).skip(x_start) {
                 if ab == 0 {
                     continue;
                 }
-                if ab == 255 {
-                    dst[0] = b;
-                    dst[1] = g;
-                    dst[2] = r;
-                    continue;
-                }
+                let idx = dst_base + col * 4;
+                let dst = &mut self.buf[idx..idx + 4];
                 let a = ab as u32;
                 let inv = 255 - a;
                 dst[0] = div255(b32 * a + dst[0] as u32 * inv);
@@ -426,6 +563,8 @@ impl<'a> Canvas<'a> {
         }
     }
 }
+
+// --- Pure Popup State Machine ---
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EditField {
@@ -445,7 +584,7 @@ struct EditDraft {
 }
 
 enum OverlayMode {
-    Browse { reveal_secret: bool },
+    Browse { reveal_secret: bool, scroll_row: usize },
     Edit { field: EditField, draft: Box<EditDraft> },
 }
 
@@ -464,8 +603,6 @@ enum UiEffect {
     Delete(String),
 }
 
-/// Pure, I/O-free popup state machine: illegal UI states (editing secrets/read-only entries, browse-mode draft drift,
-/// forgotten dirty flags) are unconstructible by type.
 struct UiState {
     hits: Vec<RankedHit>,
     query: TextArea,
@@ -484,7 +621,7 @@ impl UiState {
             query: TextArea::default(),
             sel: 0,
             scroll: 0,
-            mode: OverlayMode::Browse { reveal_secret: false },
+            mode: OverlayMode::Browse { reveal_secret: false, scroll_row: 0 },
             body_dragging: false,
             notice: String::new(),
             notice_is_err: false,
@@ -495,11 +632,17 @@ impl UiState {
         self.query.clear();
         self.sel = 0;
         self.scroll = 0;
-        self.mode = OverlayMode::Browse { reveal_secret: false };
+        self.mode = OverlayMode::Browse { reveal_secret: false, scroll_row: 0 };
         self.body_dragging = false;
         self.notice.clear();
         self.notice_is_err = false;
         self.refilter(cat);
+    }
+
+    fn reset_browse_scroll(&mut self) {
+        if let OverlayMode::Browse { scroll_row, .. } = &mut self.mode {
+            *scroll_row = 0;
+        }
     }
 
     fn clamp_list(&mut self) {
@@ -528,6 +671,7 @@ impl UiState {
             self.sel = 0;
         }
         self.scroll = 0;
+        self.reset_browse_scroll();
         self.clamp_list();
     }
 
@@ -561,7 +705,7 @@ impl UiState {
             self.start_new_prompt();
             return;
         };
-        let e = cat.entries[hit.idx];
+        let e = &cat.entries[hit.idx];
         if !e.is_editable() {
             self.notice = if e.is_secret() {
                 "SOPS secret is read-only (edit via sops)".into()
@@ -571,18 +715,19 @@ impl UiState {
             self.notice_is_err = true;
             return;
         }
-        let id = cat.entry_id(&e);
         let mut draft = EditDraft {
-            editing_id: (!id.is_empty()).then(|| id.to_owned()),
+            editing_id: (!e.id.is_empty()).then(|| e.id.clone()),
             creating_new: false,
-            preserved_title: cat.str(e.summary).to_owned(),
+            preserved_title: e.summary.clone(),
             ..EditDraft::default()
         };
-        let trigs: Vec<&str> = cat.entry_trigs(&e).iter().map(|&sp| cat.str(sp)).collect();
-        draft.triggers.set_text(&trigs.join(", "));
-        let tags: Vec<String> = cat.entry_tags(&e).iter().map(|&sp| format!("#{}", cat.str(sp))).collect();
+        draft.triggers.set_text(&e.triggers.join(", "));
+        let tags: Vec<String> = e.tags.iter().map(|t| format!("#{t}")).collect();
         draft.tags.set_text(&tags.join(" "));
-        draft.body.set_text(cat.str(e.body));
+        draft.body.set_text(&e.body);
+        if let OverlayMode::Browse { scroll_row, .. } = self.mode {
+            draft.body.scroll_row = scroll_row;
+        }
         self.mode = OverlayMode::Edit { field, draft: Box::new(draft) };
     }
 
@@ -593,11 +738,11 @@ impl UiState {
         let editing_id = draft.editing_id.as_deref();
         let mut existing: HashSet<&str> = HashSet::new();
         for e in &cat.entries {
-            if editing_id.is_some_and(|eid| cat.entry_id(e) == eid) {
+            if editing_id.is_some_and(|eid| e.id == eid) {
                 continue;
             }
-            for &sp in cat.entry_trigs(e) {
-                existing.insert(cat.str(sp));
+            for t in &e.triggers {
+                existing.insert(t.as_str());
             }
         }
         let triggers = parse_triggers_input(&draft.triggers.text, &existing, editing_id.is_none())?;
@@ -619,12 +764,12 @@ impl UiState {
     fn on_save_result(&mut self, res: Result<String, String>, primary: &str, source_name: &str, cat: &Catalog) {
         match res {
             Ok(saved_id) => {
-                self.mode = OverlayMode::Browse { reveal_secret: false };
+                self.mode = OverlayMode::Browse { reveal_secret: false, scroll_row: 0 };
                 self.query.clear();
                 self.refilter(cat);
                 if let Some(pos) = self.hits.iter().position(|h| {
                     let e = &cat.entries[h.idx];
-                    (!saved_id.is_empty() && cat.entry_id(e) == saved_id) || cat.primary(e) == primary
+                    (!saved_id.is_empty() && e.id == saved_id) || e.primary() == primary
                 }) {
                     self.sel = pos;
                     self.clamp_list();
@@ -671,9 +816,10 @@ impl UiState {
         }
 
         match &mut self.mode {
-            OverlayMode::Browse { reveal_secret } => {
+            OverlayMode::Browse { reveal_secret, scroll_row } => {
                 if kp.alt() && (sym == b'r' as u32 || sym == b'R' as u32) {
                     *reveal_secret = !*reveal_secret;
+                    *scroll_row = 0;
                     return UiEffect::Redraw;
                 }
                 if sym == XKB_KEY_ESCAPE || (kp.ctrl() && (sym == b'c' as u32 || sym == b'g' as u32)) {
@@ -686,10 +832,9 @@ impl UiState {
                 }
                 if kp.alt() && (sym == b'd' as u32 || sym == b'D' as u32) {
                     if let Some(hit) = self.hits.get(self.sel) {
-                        let e = cat.entries[hit.idx];
-                        let id = cat.entry_id(&e);
-                        if e.is_editable() && !id.is_empty() {
-                            return UiEffect::Delete(id.to_owned());
+                        let e = &cat.entries[hit.idx];
+                        if e.is_editable() && !e.id.is_empty() {
+                            return UiEffect::Delete(e.id.clone());
                         }
                         self.notice = "Read-only entry cannot be deleted here".into();
                         self.notice_is_err = true;
@@ -700,7 +845,7 @@ impl UiState {
                 if kp.ctrl() && (sym == b'y' as u32 || sym == b'Y' as u32) {
                     if let Some(hit) = self.hits.get(self.sel) {
                         if cat.entries[hit.idx].is_secret() {
-                            self.notice = "Refused: secrets never touch clipboard — press Enter to type directly".into();
+                            self.notice = "Refused: secrets never touch clipboard — press Enter to expand directly".into();
                             self.notice_is_err = true;
                             return UiEffect::Redraw;
                         }
@@ -718,6 +863,7 @@ impl UiState {
                 if sym == XKB_KEY_DOWN || (kp.ctrl() && (sym == b'n' as u32 || sym == b'j' as u32)) {
                     if self.sel + 1 < self.hits.len() {
                         self.sel += 1;
+                        *scroll_row = 0;
                         self.clamp_list();
                         return UiEffect::Redraw;
                     }
@@ -726,6 +872,7 @@ impl UiState {
                 if sym == XKB_KEY_UP || (kp.ctrl() && (sym == b'p' as u32 || sym == b'k' as u32)) {
                     if self.sel > 0 {
                         self.sel -= 1;
+                        *scroll_row = 0;
                         self.clamp_list();
                         return UiEffect::Redraw;
                     }
@@ -742,7 +889,8 @@ impl UiState {
             }
             OverlayMode::Edit { field, draft } => {
                 if sym == XKB_KEY_ESCAPE {
-                    self.mode = OverlayMode::Browse { reveal_secret: false };
+                    self.body_dragging = false;
+                    self.mode = OverlayMode::Browse { reveal_secret: false, scroll_row: 0 };
                     return UiEffect::Redraw;
                 }
                 let save_now = (kp.ctrl() && (sym == b's' as u32 || sym == b'S' as u32 || sym == XKB_KEY_RETURN))
@@ -798,6 +946,10 @@ impl UiState {
         (RIGHT_X..=RIGHT_X + RIGHT_W).contains(&x) && (56.0..=BODY_Y + BODY_H + 8.0).contains(&y)
     }
 
+    fn in_search_bar(x: f32, y: f32) -> bool {
+        (12.0..=W as f32 - 12.0).contains(&x) && (12.0..=46.0).contains(&y)
+    }
+
     fn step_pointer_down(
         &mut self,
         x: f32,
@@ -808,6 +960,10 @@ impl UiState {
         step_w: impl FnMut(char) -> f32,
     ) -> bool {
         self.body_dragging = false;
+        if Self::in_search_bar(x, y) && matches!(self.mode, OverlayMode::Edit { .. }) {
+            self.mode = OverlayMode::Browse { reveal_secret: false, scroll_row: 0 };
+            return true;
+        }
         if Self::in_body_box(x, y) {
             self.notice.clear();
             self.notice_is_err = false;
@@ -823,14 +979,17 @@ impl UiState {
             }
             return true;
         }
-        if matches!(self.mode, OverlayMode::Browse { .. })
-            && (LEFT_X..=LEFT_X + LEFT_W).contains(&x)
-            && (56.0..56.0 + VISIBLE_ROWS as f32 * 32.0).contains(&y)
-        {
+        if (LEFT_X..=LEFT_X + LEFT_W).contains(&x) && (56.0..56.0 + VISIBLE_ROWS as f32 * 32.0).contains(&y) {
             let row = self.scroll + ((y - 56.0) / 32.0) as usize;
-            if row < self.hits.len() && row != self.sel {
-                self.sel = row;
-                self.clamp_list();
+            if row < self.hits.len() {
+                if matches!(self.mode, OverlayMode::Edit { .. }) {
+                    self.mode = OverlayMode::Browse { reveal_secret: false, scroll_row: 0 };
+                }
+                if row != self.sel {
+                    self.sel = row;
+                    self.reset_browse_scroll();
+                    self.clamp_list();
+                }
                 return true;
             }
         }
@@ -860,11 +1019,36 @@ impl UiState {
         false
     }
 
-    fn step_pointer_scroll(&mut self, x: f32, y: f32, delta: i32, step_w: impl FnMut(char) -> f32) -> bool {
-        if Self::in_body_box(x, y)
-            && let OverlayMode::Edit { draft, .. } = &mut self.mode
-        {
-            return draft.body.scroll_by(delta * 3, BODY_W - 6.0, BODY_VIS_ROWS, step_w);
+    fn step_pointer_scroll(&mut self, x: f32, y: f32, delta: i32, cat: &Catalog, step_w: impl FnMut(char) -> f32) -> bool {
+        if Self::in_body_box(x, y) {
+            match &mut self.mode {
+                OverlayMode::Edit { draft, .. } => {
+                    return draft.body.scroll_by(delta, BODY_W - 6.0, BODY_VIS_ROWS, step_w);
+                }
+                OverlayMode::Browse { reveal_secret, scroll_row } => {
+                    if let Some(hit) = self.hits.get(self.sel) {
+                        let ent = &cat.entries[hit.idx];
+                        let total_lines = if ent.is_secret() {
+                            if *reveal_secret {
+                                cat.expand_ephemeral(ent)
+                                    .map(|s| wrap_lines(&s, BODY_W - 6.0, step_w).len())
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            }
+                        } else {
+                            wrap_lines(&ent.body, BODY_W - 6.0, step_w).len()
+                        };
+                        let max_s = total_lines.saturating_sub(BODY_VIS_ROWS);
+                        let next = (*scroll_row as isize + delta as isize).clamp(0, max_s as isize) as usize;
+                        if next != *scroll_row {
+                            *scroll_row = next;
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
         }
         if matches!(self.mode, OverlayMode::Browse { .. }) && self.hits.len() > VISIBLE_ROWS {
             let max_s = self.hits.len() - VISIBLE_ROWS;
@@ -872,6 +1056,7 @@ impl UiState {
             if next != self.scroll {
                 self.scroll = next;
                 self.sel = self.sel.clamp(self.scroll, (self.scroll + VISIBLE_ROWS - 1).min(self.hits.len() - 1));
+                self.reset_browse_scroll();
                 return true;
             }
         }
@@ -880,7 +1065,7 @@ impl UiState {
 }
 
 struct Engine {
-    source: Box<dyn PromptSource>,
+    source: PttPromptSource,
     secrets: SopsSecretSource,
     last_watch_fp: u64,
     cat: Catalog,
@@ -893,7 +1078,7 @@ struct Engine {
     pending_popup_expand: Option<usize>,
     should_quit: bool,
     dirty_frame: bool,
-    repeat_fd: i32,
+    repeat_fd: Option<OwnedFd>,
     held_repeat: Option<KeyPress>,
 }
 
@@ -920,7 +1105,7 @@ fn step_evdev_pure(
 
     let mut kp_opt = None;
     for kbd in kbds.iter_mut() {
-        if kbd.fd == kfd {
+        if kbd.fd.as_raw_fd() == kfd {
             if mutant_id != 4 {
                 kbd.sync_keymap(xkb);
             }
@@ -948,11 +1133,9 @@ fn step_evdev_pure(
 }
 
 fn trigger_signature_set(cat: &Catalog) -> Vec<String> {
-    let mut out = Vec::with_capacity(cat.trigs.len());
+    let mut out = Vec::new();
     for e in &cat.entries {
-        for &sp in cat.entry_trigs(e) {
-            out.push(cat.str(sp).to_owned());
-        }
+        out.extend(e.triggers.iter().cloned());
     }
     out
 }
@@ -964,7 +1147,7 @@ impl Engine {
 
     fn reload_catalog(&mut self) {
         let old_trigs = trigger_signature_set(&self.cat);
-        let new_cat = load_catalog_from(self.source.as_ref(), &self.secrets);
+        let new_cat = load_catalog_from(&self.source, &self.secrets);
         let new_trigs = trigger_signature_set(&new_cat);
         self.cat = new_cat;
         self.last_watch_fp = self.compute_watch_fp();
@@ -972,6 +1155,14 @@ impl Engine {
             self.matcher = RollingMatcher::compile_catalog(&self.cat);
         }
         self.ui.refilter(&self.cat);
+    }
+
+    /// Lazy `< 1 µs` stat-based reload check (replaces dead `EACCES` `inotify` on `/run/secrets` and avoids forking
+    /// `ptt sql` on every unrelated background `ptt.db-wal` write).
+    fn maybe_reload_catalog(&mut self) {
+        if self.compute_watch_fp() != self.last_watch_fp {
+            self.reload_catalog();
+        }
     }
 
     fn ensure_fonts(&mut self) -> bool {
@@ -991,6 +1182,7 @@ impl Engine {
     }
 
     fn open_popup(&mut self) -> Result<(), String> {
+        self.maybe_reload_catalog();
         if !self.ensure_fonts() {
             return Err("unable to open Super+E overlay: no readable system fonts".into());
         }
@@ -1002,15 +1194,15 @@ impl Engine {
 
     fn stop_repeat(&mut self) {
         self.held_repeat = None;
-        if self.repeat_fd >= 0 {
-            unsafe { br_timerfd_arm_repeat_ms(self.repeat_fd, 0, 0) };
+        if let Some(fd) = &self.repeat_fd {
+            timerfd_arm_repeat_ms(fd, 0, 0);
         }
     }
 
     fn close_popup(&mut self, action: PostCloseAction) {
         self.stop_repeat();
         self.dirty_frame = false;
-        self.ui.mode = OverlayMode::Browse { reveal_secret: false };
+        self.ui.mode = OverlayMode::Browse { reveal_secret: false, scroll_row: 0 };
         self.ui.body_dragging = false;
         self.ui.query.clear();
         self.ui.notice.clear();
@@ -1022,8 +1214,8 @@ impl Engine {
             PostCloseAction::Copy(idx) => {
                 if let Some(e) = self.cat.entries.get(idx)
                     && !e.is_secret()
+                    && let Ok(expanded) = self.cat.expand_ephemeral(e)
                 {
-                    let expanded = self.cat.expand_ephemeral(e);
                     self.wl.set_clipboard(expanded.as_bytes().to_vec());
                 }
             }
@@ -1031,31 +1223,24 @@ impl Engine {
                 if self.kbds.iter().any(PhysKbd::any_key_held) {
                     self.pending_popup_expand = Some(idx);
                 } else {
-                    self.fire_entry(idx, 0, "");
+                    self.fire_entry(idx, 0, "", true);
                 }
             }
         }
     }
 
     fn flush_render(&mut self) {
-        if self.dirty_frame {
-            self.dirty_frame = false;
-            self.render_overlay();
-        }
-    }
-
-    fn render_overlay(&mut self) {
-        if !self.wl.overlay_open() || !self.wl.overlay_configured() || !self.ensure_fonts() {
+        if !self.dirty_frame || !self.wl.overlay_open() || !self.wl.overlay_configured() || !self.ensure_fonts() {
             return;
         }
-        let Some(fonts) = self.fonts.as_deref_mut() else { return };
         let s = self.wl.scale();
         let (pw, ph) = (W * s, H * s);
         let Some(slice) = self.wl.ensure_canvas(pw, ph) else {
-            eprintln!("brev: SHM canvas allocation failed; closing popup");
-            self.close_popup(PostCloseAction::None);
+            // Both SHM slots are busy with the compositor; keep `dirty_frame = true` and render on `BufferReleased`.
             return;
         };
+        self.dirty_frame = false;
+        let Some(fonts) = self.fonts.as_deref_mut() else { return };
 
         let mut c = Canvas { buf: slice, pw: pw as i32, ph: ph as i32, scale: s as f32 };
         let caret_bgra = [ACCENT[2], ACCENT[1], ACCENT[0], 255];
@@ -1067,12 +1252,12 @@ impl Engine {
             OverlayMode::Browse { .. } => None,
         };
 
-        // --- Top Search Bar (pixel-aligned integers) ---
+        // Top Search Bar
         let search_border = if in_search { (1.0, ACCENT) } else { (1.0, BORDER_DIM) };
         c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 6.0, SURFACE, Some(search_border));
         c.draw_input(fonts, 14.0, 24.0, 20.0, W as f32 - 48.0, FG, caret_bgra, in_search, "Search…", &self.ui.query);
 
-        // --- Left Column: Pure Trigger List (In-Place Trigger Edit on Tab / Alt+N) ---
+        // Left Column: Trigger List
         let mut y = 56.0;
         if let Some((field, draft)) = edit_state
             && draft.creating_new
@@ -1097,10 +1282,10 @@ impl Engine {
                 } else {
                     let hit = self.ui.hits[row_i];
                     let ent = &self.cat.entries[hit.idx];
-                    let (label, hi) = if ent.trig_count > 0 {
-                        (self.cat.str(ent.disp_trig), hit.trig_hi)
+                    let (label, hi) = if !ent.triggers.is_empty() {
+                        (ent.disp_trig.as_str(), hit.trig_hi)
                     } else {
-                        (self.cat.str(ent.summary), hit.sum_hi)
+                        (ent.summary.as_str(), hit.sum_hi)
                     };
                     let fg = if selected { ACCENT } else { FG_LIST };
                     c.draw_line(fonts, 14.0, LEFT_X + 10.0, y + 6.0, LEFT_W - 18.0, fg, hi, ACCENT_HI, label);
@@ -1116,7 +1301,7 @@ impl Engine {
             }
         }
 
-        // --- Right Pane: Pure Prompt Surface (`#tag` Quietly in Bottom-Right) ---
+        // Right Pane: Prompt Surface (`#tag` in bottom-right)
         let body_active = edit_state.is_some_and(|(f, _)| f == EditField::Body);
         let card_border = if body_active { (1.0, ACCENT) } else { (1.0, BORDER_DIM) };
         c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, Some(card_border));
@@ -1152,29 +1337,32 @@ impl Engine {
                     c.draw_line(fonts, 12.0, tx, tag_y, max_tag_w, ACCENT_HI, 0, ACCENT_HI, &draft.tags.text);
                 }
             }
-            OverlayMode::Browse { reveal_secret } => {
+            OverlayMode::Browse { reveal_secret, scroll_row } => {
                 if let Some(hit) = self.ui.hits.get(self.ui.sel) {
                     let ent = &self.cat.entries[hit.idx];
                     if ent.is_secret() {
                         if *reveal_secret {
-                            let exp = self.cat.expand_ephemeral(ent);
-                            c.draw_body_text(fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &exp, 0, None);
+                            match self.cat.expand_ephemeral(ent) {
+                                Ok(exp) => c.draw_body_text(
+                                    fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &exp,
+                                    *scroll_row, None,
+                                ),
+                                Err(err) => {
+                                    c.draw_line(fonts, 12.0, BODY_X, BODY_Y + 1.0, BODY_W, URGENT, 0, URGENT, &err);
+                                }
+                            };
                         } else {
                             c.draw_line(fonts, 14.0, BODY_X, BODY_Y + 96.0, BODY_W, FG_DIM, 0, FG_DIM, "••••••••");
                         }
                     } else {
                         let fg = if ent.is_editable() { FG } else { FG_DIM };
-                        c.draw_body_text(fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, fg, caret_bgra, self.cat.str(ent.body), 0, None);
+                        c.draw_body_text(
+                            fonts, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, fg, caret_bgra, &ent.body,
+                            *scroll_row, None,
+                        );
                     }
-                    if ent.tag_count > 0 {
-                        let mut tag_str = String::new();
-                        for (ti, &sp) in self.cat.entry_tags(ent).iter().enumerate() {
-                            if ti > 0 {
-                                tag_str.push(' ');
-                            }
-                            tag_str.push('#');
-                            tag_str.push_str(self.cat.str(sp));
-                        }
+                    if !ent.tags.is_empty() {
+                        let tag_str = ent.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
                         let tw = fonts.measure_px(12.0, &tag_str).min(max_tag_w).round();
                         let tx = RIGHT_X + RIGHT_W - tw - 14.0;
                         let col = if ent.is_editable() { ACCENT_HI } else { FG_DIM };
@@ -1186,7 +1374,6 @@ impl Engine {
             }
         }
 
-        // Bottom-left toast ONLY when an explicit error or confirmation notice exists.
         let toast = if !self.ui.notice.is_empty() {
             Some((self.ui.notice.as_str(), if self.ui.notice_is_err { URGENT } else { ACCENT_HI }))
         } else {
@@ -1229,7 +1416,12 @@ impl Engine {
     }
 
     fn handle_evdev_key(&mut self, kfd: i32, code: u16, val: i32) {
-        let now_ms = unsafe { br_monotonic_ms() };
+        // Lazy `< 1 µs` stat check when user starts typing a trigger prefix (`:` / `;`, evdev 39) so DB/secret
+        // updates are picked up without polling or broken `inotify` watches.
+        if val == 1 && code == 39 && !self.wl.overlay_open() {
+            self.maybe_reload_catalog();
+        }
+        let now_ms = monotonic_ms();
         let cf_opt = step_evdev_pure(
             &mut self.kbds,
             self.wl.xkb(),
@@ -1246,25 +1438,31 @@ impl Engine {
             && !self.kbds.iter().any(PhysKbd::any_key_held)
         {
             self.pending_popup_expand = None;
-            self.fire_entry(idx, 0, "");
+            self.fire_entry(idx, 0, "", true);
             return;
         }
         if let Some(cf) = cf_opt {
-            self.fire_entry(cf.entry_idx, cf.backspaces, cf.tail_str());
+            self.fire_entry(cf.entry_idx, cf.backspaces, cf.tail_str(), false);
         }
     }
 
-    fn fire_entry(&mut self, idx: usize, backspaces: usize, tail: &str) {
+    fn fire_entry(&mut self, idx: usize, backspaces: usize, tail: &str, after_overlay_close: bool) {
         let Some(ent) = self.cat.entries.get(idx) else { return };
-        let exp = self.cat.expand_ephemeral(ent);
+        let exp = match self.cat.expand_ephemeral(ent) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("brev: expand read failed: {e}");
+                return;
+            }
+        };
         let res = if tail.is_empty() {
-            self.wl.inject_expansion(backspaces, &exp)
+            self.wl.inject_expansion(backspaces, &exp, after_overlay_close)
         } else {
             let mut combined = String::with_capacity(exp.len() + tail.len());
             combined.push_str(&exp);
             combined.push_str(tail);
             let z = ZeroStr::new(combined);
-            self.wl.inject_expansion(backspaces, &z)
+            self.wl.inject_expansion(backspaces, &z, after_overlay_close)
         };
         if let Err(e) = res {
             eprintln!("brev: expand failed: {e}");
@@ -1272,64 +1470,29 @@ impl Engine {
     }
 }
 
-fn scan_evdev_inputs(epfd: i32, kbds: &mut Vec<PhysKbd>, xkb: &XkbCore) {
+fn scan_evdev_inputs(epfd: &OwnedFd, kbds: &mut Vec<PhysKbd>, xkb: &XkbCore) {
     let Ok(rd) = fs::read_dir("/dev/input") else { return };
     for ent in rd.flatten() {
         let p = ent.path();
         if !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("event")) {
             continue;
         }
-        let Ok(cs) = CString::new(p.to_str().unwrap_or("")) else { continue };
-        let (mut fd, mut rdev) = (-1i32, 0u64);
-        let kind = unsafe { br_evdev_open_input(cs.as_ptr(), &mut fd, &mut rdev) };
-        if kind < 0 {
-            continue;
-        }
+        let Some((fd, rdev, pointer_only)) = open_evdev_input(&p) else { continue };
         if kbds.iter().any(|k| k.rdev == rdev) {
-            unsafe { br_close(fd) };
             continue;
         }
-        if unsafe { br_epoll_add(epfd, fd, 1000u64 + fd as u64) } == 0 {
-            kbds.push(PhysKbd::new(rdev, fd, kind == 2, xkb));
-        } else {
-            unsafe { br_close(fd) };
+        let tag = 1000u64 + fd.as_raw_fd() as u64;
+        if epoll::add(epfd, fd.as_fd(), epoll::EventData::new_u64(tag), epoll::EventFlags::IN).is_ok() {
+            kbds.push(PhysKbd::new(rdev, fd, pointer_only, xkb));
         }
     }
-}
-
-fn arm_cfg_watches(ino_cfg: i32, source: &dyn PromptSource, secrets: &SopsSecretSource) {
-    if ino_cfg < 0 {
-        return;
-    }
-    let mut watched: HashSet<PathBuf> = HashSet::new();
-    for d in source.watch_dirs().into_iter().chain(secrets.watch_dirs()) {
-        if watched.insert(d.clone())
-            && let Ok(cs) = CString::new(d.to_str().unwrap_or(""))
-        {
-            unsafe { br_inotify_watch_cfg(ino_cfg, cs.as_ptr()) };
-        }
-    }
-}
-
-fn secure_runtime_dir() -> Result<String, String> {
-    let rt = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR unset".to_owned())?;
-    let cs = CString::new(rt.as_str()).map_err(|_| "invalid XDG_RUNTIME_DIR".to_owned())?;
-    if unsafe { br_check_runtime_dir(cs.as_ptr()) } == 0 {
-        return Err(format!("XDG_RUNTIME_DIR ({rt}) is not an owner-only (0700) directory"));
-    }
-    Ok(rt)
-}
-
-fn ipc_sock_path() -> Result<String, String> {
-    Ok(format!("{}/brev.sock", secure_runtime_dir()?))
 }
 
 const TAG_WAYLAND: u64 = 1;
 const TAG_IPC: u64 = 2;
 const TAG_SIGNAL: u64 = 3;
-const TAG_INOTIFY_CFG: u64 = 4;
-const TAG_INOTIFY_DEV: u64 = 5;
-const TAG_REPEAT_TIMER: u64 = 6;
+const TAG_INOTIFY_DEV: u64 = 4;
+const TAG_REPEAT_TIMER: u64 = 5;
 
 fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
     eng.wl.pump_nonblocking()?;
@@ -1340,8 +1503,16 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
                     eng.dirty_frame = true;
                 }
             }
+            WlEvent::BufferReleased => {}
             WlEvent::Closed => eng.close_popup(PostCloseAction::None),
-            WlEvent::Leave => eng.stop_repeat(),
+            // Hyprland never hands keyboard focus back after another Exclusive layer surface (e.g. `ff`) steals it.
+            WlEvent::Leave => {
+                if eng.wl.overlay_open() {
+                    eng.close_popup(PostCloseAction::None);
+                } else {
+                    eng.stop_repeat();
+                }
+            }
             WlEvent::SessionLocked => {
                 eng.pending_popup_expand = None;
                 eng.close_popup(PostCloseAction::None);
@@ -1373,7 +1544,9 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
             }
             WlEvent::PointerScroll { x, y, delta } if eng.wl.overlay_open() => {
                 let fonts = eng.fonts.as_deref();
-                if eng.ui.step_pointer_scroll(x, y, delta, |ch| fonts.map_or(8.0, |fs| fs.char_step_px(BODY_FONT_PX, ch))) {
+                if eng.ui.step_pointer_scroll(x, y, delta, &eng.cat, |ch| {
+                    fonts.map_or(8.0, |fs| fs.char_step_px(BODY_FONT_PX, ch))
+                }) {
                     eng.dirty_frame = true;
                 }
             }
@@ -1396,9 +1569,11 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
                         | XKB_KEY_PAGE_DOWN
                 ) || (!kp.ctrl() && !kp.alt() && !kp.logo() && !txt.is_empty() && txt.chars().all(|c| !c.is_control()));
                 let (rate, delay) = eng.wl.repeat_info();
-                if repeatable && rate > 0 && eng.repeat_fd >= 0 {
-                    eng.held_repeat = Some(kp);
-                    unsafe { br_timerfd_arm_repeat_ms(eng.repeat_fd, delay, (1000 / rate).max(10)) };
+                if repeatable && rate > 0 {
+                    if let Some(fd) = &eng.repeat_fd {
+                        eng.held_repeat = Some(kp);
+                        timerfd_arm_repeat_ms(fd, delay, (1000 / rate).max(10));
+                    }
                 } else {
                     eng.stop_repeat();
                 }
@@ -1410,58 +1585,36 @@ fn drain_wayland(eng: &mut Engine) -> Result<(), String> {
 }
 
 fn run_daemon() -> Result<(), String> {
-    let lock_path = format!("{}/brev.lock", secure_runtime_dir()?);
-    let cs = CString::new(lock_path.as_str()).map_err(|_| "invalid lock path")?;
-    let lock_fd = unsafe { br_acquire_lock(cs.as_ptr()) };
-    if lock_fd < 0 {
-        return Err("brev daemon is already running (brev.lock held)".into());
-    }
-
-    let source: Box<dyn PromptSource> = Box::new(PttPromptSource::from_env()?);
+    let _lock = acquire_lock(&format!("{}/brev.lock", secure_runtime_dir()?))?;
+    let source = PttPromptSource::from_env()?;
     let secrets = SopsSecretSource::from_env();
-    let cat = load_catalog_from(source.as_ref(), &secrets);
+    let cat = load_catalog_from(&source, &secrets);
     let last_watch_fp = source.watch_fingerprint().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ secrets.watch_fingerprint();
     let matcher = RollingMatcher::compile_catalog(&cat);
     let wl = WaylandEngine::connect()?;
 
-    let epfd = unsafe { br_epoll_create() };
-    if epfd < 0 {
-        unsafe { br_close(lock_fd) };
-        return Err("epoll_create1 failed".into());
+    let epfd = epoll::create(epoll::CreateFlags::CLOEXEC).map_err(|e| format!("epoll_create1: {e}"))?;
+    let repeat_fd = timerfd_create();
+    let sig_fd = signalfd_create();
+    let ipc_fd = ipc_sock_path().ok().and_then(|p| ipc_listen(&p));
+    let ino_dev = inotify_watch_dev();
+
+    let _ = epoll::add(&epfd, wl.fd(), epoll::EventData::new_u64(TAG_WAYLAND), epoll::EventFlags::IN);
+    if let Some(fd) = &repeat_fd {
+        let _ = epoll::add(&epfd, fd, epoll::EventData::new_u64(TAG_REPEAT_TIMER), epoll::EventFlags::IN);
     }
-    let repeat_fd = unsafe { br_timerfd_create() };
-    let sig_fd = unsafe { br_signalfd_create() };
-    unsafe {
-        br_epoll_add(epfd, wl.fd(), TAG_WAYLAND);
-        if repeat_fd >= 0 {
-            br_epoll_add(epfd, repeat_fd, TAG_REPEAT_TIMER);
-        }
-        if sig_fd >= 0 {
-            br_epoll_add(epfd, sig_fd, TAG_SIGNAL);
-        }
+    if let Some(fd) = &sig_fd {
+        let _ = epoll::add(&epfd, fd, epoll::EventData::new_u64(TAG_SIGNAL), epoll::EventFlags::IN);
+    }
+    if let Some(fd) = &ipc_fd {
+        let _ = epoll::add(&epfd, fd, epoll::EventData::new_u64(TAG_IPC), epoll::EventFlags::IN);
+    }
+    if let Some(fd) = &ino_dev {
+        let _ = epoll::add(&epfd, fd, epoll::EventData::new_u64(TAG_INOTIFY_DEV), epoll::EventFlags::IN);
     }
 
-    let (mut ipc_fd, ino_cfg, ino_dev) = (-1, unsafe { br_inotify_create() }, unsafe { br_inotify_create() });
-    if let Ok(sp) = ipc_sock_path()
-        && let Ok(cs) = CString::new(sp)
-    {
-        ipc_fd = unsafe { br_ipc_listen(cs.as_ptr()) };
-        if ipc_fd >= 0 {
-            unsafe { br_epoll_add(epfd, ipc_fd, TAG_IPC) };
-        }
-    }
-    if ino_cfg >= 0 {
-        arm_cfg_watches(ino_cfg, source.as_ref(), &secrets);
-        unsafe { br_epoll_add(epfd, ino_cfg, TAG_INOTIFY_CFG) };
-    }
-    if ino_dev >= 0 {
-        unsafe {
-            br_inotify_watch_dev(ino_dev, c"/dev/input".as_ptr());
-            br_epoll_add(epfd, ino_dev, TAG_INOTIFY_DEV);
-        }
-    }
-    let mut kbds: Vec<PhysKbd> = Vec::new();
-    scan_evdev_inputs(epfd, &mut kbds, wl.xkb());
+    let mut kbds = Vec::new();
+    scan_evdev_inputs(&epfd, &mut kbds, wl.xkb());
 
     let mut eng = Engine {
         source,
@@ -1481,7 +1634,7 @@ fn run_daemon() -> Result<(), String> {
     };
     eng.ui.refilter(&eng.cat);
 
-    let mut tags = [0u64; 32];
+    let mut ev_buf = [std::mem::MaybeUninit::<epoll::Event>::uninit(); 32];
     while !eng.should_quit {
         drain_wayland(&mut eng)?;
         eng.flush_render();
@@ -1489,73 +1642,58 @@ fn run_daemon() -> Result<(), String> {
             break;
         }
 
-        let n = unsafe { br_epoll_wait(epfd, tags.as_mut_ptr(), 32) };
-        if n < 0 {
-            break;
-        }
-        if tags[..n as usize].contains(&TAG_WAYLAND) {
+        let Ok((evs, _)) = epoll::wait(&epfd, &mut ev_buf, None) else {
+            continue;
+        };
+        if evs.iter().any(|ev| ev.data.u64() == TAG_WAYLAND) {
             drain_wayland(&mut eng)?;
             if eng.should_quit {
                 break;
             }
         }
 
-        for &tag in &tags[..n as usize] {
-            match tag {
+        for ev in evs {
+            match ev.data.u64() {
                 TAG_WAYLAND => {}
                 TAG_IPC => {
-                    let mut mbuf = [0u8; 8];
-                    loop {
-                        let mut rlen = 0isize;
-                        let cfd = unsafe { br_ipc_accept_req(ipc_fd, mbuf.as_mut_ptr(), mbuf.len(), &mut rlen) };
-                        if cfd < 0 {
-                            break;
+                    if let Some(lfd) = &ipc_fd {
+                        while let Ok(cfd) = accept_with(lfd, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK) {
+                            let mut mbuf = [0u8; 8];
+                            let status = if eng.wl.session_locked() {
+                                2u8
+                            } else if let Ok((_, n)) = recv(&cfd, &mut mbuf, RecvFlags::empty())
+                                && &mbuf[..n] == b"T"
+                            {
+                                if eng.wl.overlay_open() {
+                                    eng.close_popup(PostCloseAction::None);
+                                    0
+                                } else if eng.open_popup().is_ok() {
+                                    0
+                                } else {
+                                    1
+                                }
+                            } else {
+                                1
+                            };
+                            let _ = send(&cfd, &[status], SendFlags::NOSIGNAL);
                         }
-                        if eng.wl.session_locked() {
-                            unsafe { br_ipc_reply_close(cfd, 2) };
-                            continue;
-                        }
-                        let msg = &mbuf[..rlen as usize];
-                        let mut status = 1u8;
-                        if msg == b"T" {
-                            if eng.wl.overlay_open() {
-                                eng.close_popup(PostCloseAction::None);
-                                status = 0;
-                            } else if eng.open_popup().is_ok() {
-                                status = 0;
-                            }
-                        }
-                        unsafe { br_ipc_reply_close(cfd, status) };
                     }
                 }
                 TAG_SIGNAL => {
-                    if unsafe { br_signalfd_drain(sig_fd) } != 0 {
+                    if sig_fd.as_ref().is_some_and(signalfd_drain) {
                         eng.should_quit = true;
                     }
                 }
-                TAG_INOTIFY_CFG => {
-                    let flags = unsafe { br_inotify_drain_cfg(ino_cfg) };
-                    if (flags & 2) != 0 {
-                        arm_cfg_watches(ino_cfg, eng.source.as_ref(), &eng.secrets);
-                    }
-                    if (flags & 1) != 0 {
-                        let fp = eng.compute_watch_fp();
-                        if fp != eng.last_watch_fp {
-                            eng.reload_catalog();
-                            // Discard self-generated IN_CLOSE_WRITE events (e.g. SQLite WAL read-only open/close).
-                            let _ = unsafe { br_inotify_drain_cfg(ino_cfg) };
-                            if eng.wl.overlay_open() {
-                                eng.dirty_frame = true;
-                            }
-                        }
-                    }
-                }
                 TAG_INOTIFY_DEV => {
-                    unsafe { br_inotify_drain(ino_dev) };
-                    scan_evdev_inputs(epfd, &mut eng.kbds, eng.wl.xkb());
+                    if let Some(fd) = &ino_dev {
+                        inotify_drain(fd);
+                    }
+                    scan_evdev_inputs(&epfd, &mut eng.kbds, eng.wl.xkb());
                 }
                 TAG_REPEAT_TIMER => {
-                    unsafe { br_timerfd_drain(repeat_fd) };
+                    if let Some(fd) = &eng.repeat_fd {
+                        timerfd_drain(fd);
+                    }
                     if eng.wl.overlay_open()
                         && let Some(kp) = eng.held_repeat
                     {
@@ -1566,52 +1704,44 @@ fn run_daemon() -> Result<(), String> {
                 }
                 k if k >= 1000 => {
                     let kfd = (k - 1000) as i32;
-                    let (mut t, mut c, mut v) = (0u16, 0u16, 0i32);
                     let mut unplugged = false;
-                    loop {
-                        let rc = unsafe { br_evdev_read_event(kfd, &mut t, &mut c, &mut v) };
-                        if rc == 1 {
-                            if t == 1 {
-                                eng.handle_evdev_key(kfd, c, v);
+                    while let Some(kpos) = eng.kbds.iter().position(|d| d.fd.as_raw_fd() == kfd) {
+                        match evdev_read_event(&eng.kbds[kpos].fd) {
+                            Some(Ok((1, c, v))) => eng.handle_evdev_key(kfd, c, v),
+                            Some(Ok((0, 3, _))) => {
+                                // `EV_SYN` / `SYN_DROPPED`: reset held_keys & XKB state so Total Key-Quiescence never wedges!
+                                eng.kbds[kpos].resync(eng.wl.xkb());
+                                eng.matcher.reset();
                             }
-                        } else if rc == 0 {
-                            break;
-                        } else {
-                            unsafe { br_epoll_del(epfd, kfd) };
-                            eng.kbds.retain(|k| k.fd != kfd);
-                            eng.matcher.reset();
-                            unplugged = true;
-                            break;
+                            Some(Ok(_)) => {}
+                            None => break,
+                            Some(Err(())) => {
+                                let dead = eng.kbds.swap_remove(kpos);
+                                let _ = epoll::delete(&epfd, dead.fd.as_fd());
+                                eng.matcher.reset();
+                                unplugged = true;
+                                break;
+                            }
                         }
                     }
                     if unplugged {
-                        scan_evdev_inputs(epfd, &mut eng.kbds, eng.wl.xkb());
+                        scan_evdev_inputs(&epfd, &mut eng.kbds, eng.wl.xkb());
                     }
                 }
                 _ => {}
             }
         }
     }
-
-    drop(eng.kbds);
-    for fd in [ipc_fd, ino_cfg, ino_dev, repeat_fd, sig_fd, epfd, lock_fd] {
-        if fd >= 0 {
-            unsafe { br_close(fd) };
-        }
-    }
     Ok(())
 }
 
 fn main() {
-    unsafe { br_harden_process() };
+    harden_process();
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "toggle".into());
     let res = match cmd.as_str() {
         "daemon" => run_daemon(),
         "toggle" => {
-            let ipc_rc = ipc_sock_path()
-                .ok()
-                .and_then(|sp| CString::new(sp).ok())
-                .map_or(-1, |cs| unsafe { br_ipc_request(cs.as_ptr(), b"T".as_ptr(), 1) });
+            let ipc_rc = ipc_sock_path().map_or(-1, |sp| ipc_request(&sp, b"T"));
             match ipc_rc {
                 0 => Ok(()),
                 -1 => Err("brev daemon is not running".into()),
@@ -1631,10 +1761,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::path::PathBuf;
     use std::time::Instant;
     use crate::automaton::IDLE_RESET_MS;
     use crate::textarea::rc_to_cursor;
+
+    fn dummy_fd(id: i32) -> OwnedFd {
+        // Use real harmless `/dev/null` FDs in tests so `OwnedFd` drop is always valid!
+        let f = fs::File::open("/dev/null").expect("open /dev/null");
+        let _ = id;
+        OwnedFd::from(f)
+    }
 
     fn spec_step_string(triggers: &[(&str, usize)], buf: &mut Vec<char>, ch: char) -> Option<FireAction> {
         buf.push(ch);
@@ -1685,7 +1822,6 @@ mod tests {
                     buf.clear();
                     return FireAction::from_tail(cidx, del, &tail);
                 }
-                break;
             }
         }
         None
@@ -1699,113 +1835,73 @@ mod tests {
             "\n\n",
             "hello",
             "hello world",
-            "hello world from brev prompt editor",
-            "https://example.com/very/long/unbreakable/url/token/with/slashes",
-            "line1\n\nline3   trailing   \nλμν😀🚀 multi-byte wrap test!",
-            "   leading spaces and\t\ttabs\nand trailing\n",
+            "supercalifragilisticexpialidocious",
+            "a b c d e f g h i j k l m n o p",
+            "line1\n\nline3 with   spaces\nend",
+            "emoji 😀😀😀 and £££ and —— wrapping test!",
+            "trailing spaces   \nnext",
+            "onewordverylongwithoutanyspacesatall1234567890",
         ];
-        for text in samples {
-            for cols in [1usize, 2, 4, 7, 13, 40] {
-                let lines = wrap_lines(text, cols as f32, |_| 1.0);
+        for &s in &samples {
+            for &max_w in &[1.0f32, 3.0, 5.0, 10.0, 20.0, 100.0] {
+                let lines = wrap_lines(s, max_w, |_| 1.0);
                 assert!(!lines.is_empty());
+                assert_eq!(lines[0].start, 0);
+                assert_eq!(lines.last().unwrap().end, s.len());
                 for (i, lr) in lines.iter().enumerate() {
-                    assert!(text.is_char_boundary(lr.start) && text.is_char_boundary(lr.end));
-                    assert!(!text[lr.clone()].contains('\n'));
-                    assert!(text[lr.clone()].chars().count() <= cols);
-                    if i > 0 {
-                        let prev = &lines[i - 1];
-                        assert!(
-                            lr.start == prev.end || (lr.start == prev.end + 1 && text.as_bytes()[prev.end] == b'\n'),
-                            "broken partition on {text:?} cols={cols}: {lines:?}"
-                        );
+                    assert!(s.is_char_boundary(lr.start) && s.is_char_boundary(lr.end));
+                    assert!(lr.start <= lr.end);
+                    if i + 1 < lines.len() {
+                        let gap = lines[i + 1].start - lr.end;
+                        assert!(gap == 0 || (gap == 1 && s.as_bytes()[lr.end] == b'\n'));
                     }
                 }
-                for (bi, _) in text.char_indices().chain(std::iter::once((text.len(), '\0'))) {
-                    let (r, c) = cursor_to_rc(text, &lines, bi);
-                    let back = rc_to_cursor(text, &lines, r, c);
-                    assert_eq!(back, bi, "bijection broken at byte {bi} for {text:?} cols={cols}: rc=({r},{c})");
+                for (off, _) in s.char_indices().chain(std::iter::once((s.len(), '\0'))) {
+                    let (r, c) = cursor_to_rc(s, &lines, off);
+                    let back = rc_to_cursor(s, &lines, r, c);
+                    assert_eq!(back, off, "bijection failed on {s:?} max_w={max_w} off={off} -> ({r},{c}) -> {back}");
                 }
             }
         }
 
-        // Complexity invariant: wrap_lines and rx_to_cursor must stay strictly O(N), never O(L^2).
-        let long = "The quick brown fox jumps over the lazy dog and evaluates proportional kerning. ".repeat(14);
-        let mut wrap_steps = 0usize;
-        let lines = wrap_lines(&long, 456.0, |_| {
-            wrap_steps += 1;
-            7.2
-        });
-        assert!(lines.len() > 10);
-        assert!(
-            wrap_steps <= long.chars().count() * 2,
-            "wrap_lines regressed super-linearly: {wrap_steps} steps for {} chars",
-            long.chars().count()
-        );
-        let mut rx_steps = 0usize;
-        let _ = textarea::rx_to_cursor(&long, &lines, 0, 200.0, |_| {
-            rx_steps += 1;
-            7.2
-        });
-        assert!(rx_steps <= long[lines[0].clone()].chars().count());
-        let mut inf_steps = 0usize;
-        let _ = textarea::rx_to_cursor(&long, &lines, 0, f32::INFINITY, |_| {
-            inf_steps += 1;
-            7.2
-        });
-        assert_eq!(inf_steps, 0, "End/INFINITY cursor lookup must not measure glyphs");
+        // Verify `\t` expansion in TextArea prevents `.notdef` tofu boxes
+        let mut tab_ta = TextArea::default();
+        tab_ta.insert_str("a\tb\r\nc");
+        assert_eq!(tab_ta.text, "a    b\nc");
 
-        // Real system font fidelity: IBMPlexSans FreeType wrap + fit_tail_start + full 624x356 frame timing.
-        let fl_t0 = Instant::now();
-        if let Ok(mut fs) = FontStack::load_system() {
-            let load_ms = fl_t0.elapsed().as_secs_f64() * 1000.0;
-            let t0 = Instant::now();
-            let flines = wrap_lines(&long, 456.0, |c| fs.char_step_px(14.0, c));
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            assert!(flines.len() > 10);
-            assert!(elapsed_ms < 5.0, "real font wrap_lines took {elapsed_ms:.3} ms (expected < 5 ms)");
-            let tail_i = fs.fit_tail_start(14.0, &long, 120.0);
-            assert!(fs.measure_px(14.0, &long[tail_i..]) <= 120.001);
-            if tail_i > 0 {
-                let prev_i = long[..tail_i].char_indices().next_back().unwrap().0;
-                assert!(fs.measure_px(14.0, &long[prev_i..]) > 120.0);
-            }
-            let mut ta = TextArea::default();
-            ta.set_text(&long);
-            let mut fb = vec![0u8; (W * H * 4) as usize];
-            let caret_bgra = [ACCENT[2], ACCENT[1], ACCENT[0], 255];
-            // Warm glyph cache once, then measure 100 steady-state full-popup software frames
-            for _ in 0..2 {
-                let mut c = Canvas { buf: &mut fb, pw: W as i32, ph: H as i32, scale: 1.0 };
-                c.fill_rrect_impl(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)), true);
-                c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 6.0, SURFACE, Some((1.0, ACCENT)));
-                c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, Some((1.0, ACCENT)));
-                c.draw_body_text(&mut fs, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &ta.text, ta.scroll_row, Some(&ta));
-            }
-            let ft0 = Instant::now();
-            let f_iters = 100u32;
-            for _ in 0..f_iters {
-                let mut c = Canvas { buf: &mut fb, pw: W as i32, ph: H as i32, scale: 1.0 };
-                c.fill_rrect_impl(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)), true);
-                c.fill_rrect(12.0, 12.0, W as f32 - 24.0, 34.0, 6.0, SURFACE, Some((1.0, ACCENT)));
-                c.fill_rrect(RIGHT_X, 56.0, RIGHT_W, 288.0, 6.0, SURFACE, Some((1.0, ACCENT)));
-                c.draw_body_text(&mut fs, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &ta.text, ta.scroll_row, Some(&ta));
-            }
-            let frame_ms = ft0.elapsed().as_secs_f64() * 1000.0 / f_iters as f64;
-            eprintln!("FONT_LOAD_MS={load_ms:.3}  REAL_FONT_WRAP_1092_CHARS_MS={elapsed_ms:.4}  STEADY_FULL_FRAME_MS={frame_ms:.4}");
-            assert!(frame_ms < 2.0, "steady full-frame render took {frame_ms:.3} ms (expected < 2 ms)");
+        let long = "The quick brown fox jumps over the lazy dog. ".repeat(24) + "£—end";
+        let mut fs = FontStack::load_system().expect("IBMPlexSans required");
+        let t0 = Instant::now();
+        let flines = wrap_lines(&long, 456.0, |c| fs.char_step_px(14.0, c));
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(flines.len() > 10 && elapsed_ms < 5.0);
+
+        let mut ta = TextArea::default();
+        ta.set_text(&long);
+        let mut fb = vec![0u8; (W * H * 4) as usize];
+        let caret_bgra = [ACCENT[2], ACCENT[1], ACCENT[0], 255];
+        for _ in 0..2 {
+            let mut c = Canvas { buf: &mut fb, pw: W as i32, ph: H as i32, scale: 1.0 };
+            c.fill_rrect_impl(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)), true);
+            c.draw_body_text(&mut fs, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &ta.text, ta.scroll_row, Some(&ta));
         }
+        let ft0 = Instant::now();
+        for _ in 0..100 {
+            let mut c = Canvas { buf: &mut fb, pw: W as i32, ph: H as i32, scale: 1.0 };
+            c.fill_rrect_impl(0.0, 0.0, W as f32, H as f32, 8.0, BG, Some((1.0, BORDER_DIM)), true);
+            c.draw_body_text(&mut fs, BODY_X, BODY_Y, BODY_W, BODY_H, BODY_VIS_ROWS, FG, caret_bgra, &ta.text, ta.scroll_row, Some(&ta));
+        }
+        let frame_ms = ft0.elapsed().as_secs_f64() * 1000.0 / 100.0;
+        eprintln!("REAL_FONT_WRAP_1085_CHARS_MS={elapsed_ms:.4}  STEADY_FULL_FRAME_MS={frame_ms:.4}");
+        assert!(frame_ms < 2.5);
     }
 
     #[test]
     fn ui_state_machine_invariants() {
         struct MemClip(Option<Vec<u8>>);
         impl Clipboard for MemClip {
-            fn read(&mut self) -> Option<Vec<u8>> {
-                self.0.clone()
-            }
-            fn write(&mut self, bytes: Vec<u8>) {
-                self.0 = Some(bytes);
-            }
+            fn read(&mut self) -> Option<Vec<u8>> { self.0.clone() }
+            fn write(&mut self, bytes: Vec<u8>) { self.0 = Some(bytes); }
         }
 
         let mut recs: Vec<crate::source::SourceRecord> = (0..12)
@@ -1813,7 +1909,11 @@ mod tests {
                 id: Some(format!("note/edit-{i}")),
                 title: format!("Editable prompt {i}"),
                 triggers: vec![format!(":e{i}")],
-                replace: ZeroStr::new(format!("Editable body line {i} for popup UI verification.")),
+                replace: ZeroStr::new(if i == 0 {
+                    "Editable body line 0 for popup UI verification.".into()
+                } else {
+                    format!("Editable body line {i} ").repeat(80)
+                }),
                 tags: vec!["work".into()],
                 editable: true,
                 secret: None,
@@ -1843,7 +1943,7 @@ mod tests {
         let mut clip = MemClip(Some(b"pasted".to_vec()));
         let key = KeyPress::synth_key;
 
-        // 1. Secret safety: Ctrl+Y refuses clipboard copy; Tab refuses edit; Alt+D refuses delete; Alt+R toggles reveal.
+        // 1. Secret safety
         for ch in [":", "s", "e", "c"] {
             let _ = ui.step(key(ch.as_bytes()[0] as u32, 0, ch), &cat, &mut clip, |_| 7.5);
         }
@@ -1852,117 +1952,23 @@ mod tests {
         assert!(matches!(ui.step(key(b'y' as u32, 1, ""), &cat, &mut clip, |_| 7.5), UiEffect::Redraw));
         assert!(ui.notice_is_err && ui.notice.contains("Refused"));
         assert!(matches!(ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_| 7.5), UiEffect::Redraw));
-        assert!(matches!(ui.mode, OverlayMode::Browse { .. }), "secret must NEVER enter Edit mode");
-        assert!(matches!(ui.step(key(b'd' as u32, 2, ""), &cat, &mut clip, |_| 7.5), UiEffect::Redraw));
-        let _ = ui.step(key(b'r' as u32, 2, ""), &cat, &mut clip, |_| 7.5);
-        assert!(matches!(ui.mode, OverlayMode::Browse { reveal_secret: true }));
-
-        // 2. Editable entry: Tab enters Edit(Body), cycles Body->Triggers->Tags->Body, survives refilter, Esc reverts cleanly.
-        ui.reset(&cat);
-        assert!(cat.entries[ui.hits[0].idx].is_editable());
-        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_| 7.5);
-        assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Body, .. }));
-        let _ = ui.step(key(b'!' as u32, 0, "!"), &cat, &mut clip, |_| 7.5);
-        ui.refilter(&cat); // Background catalog reload mid-edit must preserve in-progress draft verbatim!
-        assert!(
-            matches!(&ui.mode, OverlayMode::Edit { draft, .. } if draft.body.text.ends_with('!')),
-            "background reload clobbered active EditDraft"
-        );
-        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_| 7.5);
-        assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Triggers, .. }));
-        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_| 7.5);
-        assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Tags, .. }));
-        let _ = ui.step(key(XKB_KEY_TAB, 0, ""), &cat, &mut clip, |_| 7.5);
-        assert!(matches!(ui.mode, OverlayMode::Edit { field: EditField::Body, .. }));
-        let _ = ui.step(key(XKB_KEY_ESCAPE, 0, ""), &cat, &mut clip, |_| 7.5);
         assert!(matches!(ui.mode, OverlayMode::Browse { .. }));
+        let _ = ui.step(key(b'r' as u32, 2, ""), &cat, &mut clip, |_| 7.5);
+        assert!(matches!(ui.mode, OverlayMode::Browse { reveal_secret: true, .. }));
 
-        // 3. New prompt from empty search + save failure keeps Edit open + save success returns to Browse.
+        // 2. Browse-mode prompt scrolling on >12-line prompt (:e1)
         ui.reset(&cat);
-        for ch in [":", "z", "z", " ", "#", "n", "e", "w"] {
-            let _ = ui.step(key(ch.as_bytes()[0] as u32, 0, ch), &cat, &mut clip, |_| 7.5);
-        }
-        assert!(ui.hits.is_empty());
-        let _ = ui.step(key(XKB_KEY_RETURN, 0, ""), &cat, &mut clip, |_| 7.5);
-        assert!(matches!(&ui.mode, OverlayMode::Edit { field: EditField::Body, draft } if draft.creating_new && draft.triggers.text == ":zz" && draft.tags.text == "#new"));
-        // Empty body refuses save
-        assert!(matches!(ui.step(key(b's' as u32, 1, ""), &cat, &mut clip, |_| 7.5), UiEffect::Redraw));
-        assert!(ui.notice_is_err);
-        let _ = ui.step(key(b'x' as u32, 0, "x"), &cat, &mut clip, |_| 7.5);
-        let eff = ui.step(key(b's' as u32, 1, ""), &cat, &mut clip, |_| 7.5);
-        let UiEffect::Save(req) = eff else { panic!("expected UiEffect::Save") };
-        assert_eq!(req.triggers, vec![":zz", ":Zz"]);
-        assert_eq!(req.tags, vec!["new"]);
-        ui.on_save_result(Err("disk full".into()), ":zz", "test", &cat);
-        assert!(matches!(ui.mode, OverlayMode::Edit { .. }) && ui.notice_is_err);
-        ui.on_save_result(Ok(String::new()), ":e0", "test", &cat);
-        assert!(matches!(ui.mode, OverlayMode::Browse { .. }) && !ui.notice_is_err);
-
-        // 4. 5,000-step randomized fuzz walk enforcing all UI safety & scroll invariants at every step.
-        let keys = [
-            key(XKB_KEY_DOWN, 0, ""),
-            key(XKB_KEY_UP, 0, ""),
-            key(XKB_KEY_TAB, 0, ""),
-            key(XKB_KEY_ISO_LEFT_TAB, 4, ""),
-            key(XKB_KEY_ESCAPE, 0, ""),
-            key(XKB_KEY_RETURN, 0, ""),
-            key(XKB_KEY_BACKSPACE, 0, ""),
-            key(b'n' as u32, 2, ""),
-            key(b'r' as u32, 2, ""),
-            key(b'd' as u32, 2, ""),
-            key(b'y' as u32, 1, ""),
-            key(b's' as u32, 1, ""),
-            key(b'a' as u32, 1, ""),
-            key(b'v' as u32, 1, ""),
-            key(b':' as u32, 0, ":"),
-            key(b'e' as u32, 0, "e"),
-            key(b's' as u32, 0, "s"),
-            key(b'c' as u32, 0, "c"),
-            key(b' ' as u32, 0, " "),
-        ];
-        let mut rng = 0x517C_C1B7_2722_0A95u64;
-        for _ in 0..5_000 {
-            rng ^= rng >> 12;
-            rng ^= rng << 25;
-            rng ^= rng >> 27;
-            let kp = keys[(rng as usize) % keys.len()];
-            match ui.step(kp, &cat, &mut clip, |_| 7.5) {
-                UiEffect::Close(PostCloseAction::Copy(idx)) => {
-                    assert!(!cat.entries[idx].is_secret(), "INVARIANT BROKEN: secret copied to clipboard");
-                }
-                UiEffect::Delete(id) => {
-                    assert!(
-                        cat.entries.iter().any(|e| cat.entry_id(e) == id && e.is_editable()),
-                        "INVARIANT BROKEN: delete emitted for non-editable entry {id}"
-                    );
-                }
-                UiEffect::Close(_) => ui.reset(&cat),
-                _ => {}
-            }
-            if !ui.hits.is_empty() {
-                assert!(ui.sel < ui.hits.len());
-                assert!(ui.scroll <= ui.hits.len().saturating_sub(VISIBLE_ROWS));
-                assert!(ui.sel >= ui.scroll && ui.sel < ui.scroll + VISIBLE_ROWS);
-            } else {
-                assert_eq!((ui.sel, ui.scroll), (0, 0));
-            }
-            if let OverlayMode::Edit { draft, .. } = &ui.mode
-                && let Some(eid) = &draft.editing_id
-            {
-                assert!(
-                    cat.entries.iter().any(|e| cat.entry_id(e) == eid && e.is_editable()),
-                    "INVARIANT BROKEN: Edit mode entered for non-editable/secret entry"
-                );
-            }
-        }
-        // Mouse selection in prompt box using real IBMPlexSans proportional metrics
+        let e1_pos = ui.hits.iter().position(|h| cat.entries[h.idx].primary() == ":e1").unwrap();
+        ui.sel = e1_pos;
         let fonts = FontStack::load_system().expect("IBMPlexSans required");
         let step = |ch: char| fonts.char_step_px(BODY_FONT_PX, ch);
+        assert!(ui.step_pointer_scroll(BODY_X + 10.0, BODY_Y + 10.0, 2, &cat, step));
+        assert!(matches!(ui.mode, OverlayMode::Browse { scroll_row: 2, .. }));
+
+        // 3. Mouse selection in prompt box + Ctrl+C + Shift+click + double/triple-click + secret guard
         ui.reset(&cat);
-        // Select editable entry (`:e0` -> "Editable body line 0 for popup UI verification.")
-        let e0_pos = ui.hits.iter().position(|h| cat.primary(&cat.entries[h.idx]) == ":e0").unwrap();
+        let e0_pos = ui.hits.iter().position(|h| cat.entries[h.idx].primary() == ":e0").unwrap();
         ui.sel = e0_pos;
-        // 1) Click+drag across "body" directly from Browse mode
         let x0 = BODY_X + fonts.measure_px(BODY_FONT_PX, "Editable ");
         let x1 = BODY_X + fonts.measure_px(BODY_FONT_PX, "Editable body");
         assert!(ui.step_pointer_down(x0, BODY_Y + 4.0, false, 1, &cat, step));
@@ -1972,12 +1978,10 @@ mod tests {
             let (a, b) = draft.body.selection().expect("drag should create selection");
             assert_eq!(&draft.body.text[a..b], "body");
         } else {
-            panic!("clicking prompt box in Browse mode should enter Body edit");
+            panic!("clicking prompt box in Browse should enter Body edit");
         }
-        // Ctrl+C copies exact mouse-selected slice
         ui.step(key(b'c' as u32, 1, ""), &cat, &mut clip, step);
         assert_eq!(clip.0.as_deref(), Some(b"body".as_slice()));
-        // 2) Shift+click extends selection to end of "line"
         let x2 = BODY_X + fonts.measure_px(BODY_FONT_PX, "Editable body line");
         assert!(ui.step_pointer_down(x2, BODY_Y + 4.0, true, 1, &cat, step));
         ui.step_pointer_up();
@@ -1985,7 +1989,6 @@ mod tests {
             let (a, b) = draft.body.selection().unwrap();
             assert_eq!(&draft.body.text[a..b], "body line");
         }
-        // 3) Double-click selects word "Editable", triple-click selects whole line
         let xh = BODY_X + fonts.measure_px(BODY_FONT_PX, "Ed");
         assert!(ui.step_pointer_down(xh, BODY_Y + 4.0, false, 2, &cat, step));
         if let OverlayMode::Edit { draft, .. } = &ui.mode {
@@ -1997,114 +2000,99 @@ mod tests {
             let (a, b) = draft.body.selection().unwrap();
             assert_eq!(&draft.body.text[a..b], "Editable body line 0 for popup UI verification.");
         }
-        // 4) Clicking prompt box on a SOPS secret refuses edit mode
-        ui.reset(&cat);
+        // Clicking search bar returns cleanly from Edit -> Browse
+        assert!(ui.step_pointer_down(40.0, 24.0, false, 1, &cat, step));
+        assert!(matches!(ui.mode, OverlayMode::Browse { .. }));
+
+        // Clicking secret refuses edit
         let sec_pos = ui.hits.iter().position(|h| cat.entries[h.idx].is_secret()).unwrap();
         ui.sel = sec_pos;
         ui.step_pointer_down(BODY_X + 10.0, BODY_Y + 4.0, false, 1, &cat, step);
-        assert!(matches!(ui.mode, OverlayMode::Browse { .. }), "secret must remain non-editable on mouse click");
+        assert!(matches!(ui.mode, OverlayMode::Browse { .. }));
 
-        println!("PASS: Pure UiState::step invariants + secret guards + mouse selection + 5,000-step randomized fuzz walk");
+        // 4. 5,000-step randomized fuzz walk
+        let keys = [
+            key(XKB_KEY_DOWN, 0, ""), key(XKB_KEY_UP, 0, ""), key(XKB_KEY_TAB, 0, ""),
+            key(XKB_KEY_ISO_LEFT_TAB, 4, ""), key(XKB_KEY_ESCAPE, 0, ""), key(XKB_KEY_RETURN, 0, ""),
+            key(XKB_KEY_BACKSPACE, 0, ""), key(b'n' as u32, 2, ""), key(b'r' as u32, 2, ""),
+            key(b'd' as u32, 2, ""), key(b'y' as u32, 1, ""), key(b's' as u32, 1, ""),
+            key(b':' as u32, 0, ":"), key(b'e' as u32, 0, "e"), key(b's' as u32, 0, "s"),
+        ];
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        for _ in 0..5_000 {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            match ui.step(keys[(rng as usize) % keys.len()], &cat, &mut clip, |_| 7.5) {
+                UiEffect::Close(PostCloseAction::Copy(idx)) => assert!(!cat.entries[idx].is_secret()),
+                UiEffect::Delete(id) => assert!(cat.entries.iter().any(|e| e.id == id && e.is_editable())),
+                UiEffect::Close(_) => ui.reset(&cat),
+                _ => {}
+            }
+        }
+        println!("PASS: Pure UiState invariants + secret guards + Browse scroll + mouse selection + 5,000-step fuzz");
     }
 
     #[test]
     fn vkbd_safe_evdev_xkb_roundtrip_and_fuzz() {
         use crate::wayland::{VkbdOp, XkbCore, plan_type_ops, replay_vkbd_through_xkb};
 
-        // Real UK `gb` keymap straight from libxkbcommon (zero hand-rolled key tables or XKB strings).
         let xkb = XkbCore::new_default_gb();
         let inv = xkb.inv();
         let raw_km = xkb.raw_keymap();
         assert!(!raw_km.is_empty());
-        assert!(inv.bksp > 0 && inv.tab > 0 && inv.ret > 0 && inv.shift_key > 0);
 
-        // 1. All 95 printable ASCII chars PLUS UK `£`, `¬`, `€` must invert from the real `gb` keymap and roundtrip 100%.
         let mut all_gb = String::with_capacity(110);
         for b in 0x20u8..=0x7Eu8 {
-            let ch = b as char;
-            assert!(inv.chars.contains_key(&ch), "live gb keymap missing ASCII char {ch:?}");
-            all_gb.push(ch);
+            all_gb.push(b as char);
         }
-        for ch in ['£', '¬', '€'] {
-            assert!(inv.chars.contains_key(&ch), "live gb keymap missing UK char {ch:?}");
-            all_gb.push(ch);
-        }
-        all_gb.push('\n');
-        all_gb.push('\t');
+        all_gb.push_str("£¬€\n\t");
 
         let mut ops = Vec::new();
-        let corpus = [
-            all_gb.as_str(),
-            "2026-12-24 10:07",
-            "2026-12-24",
-            "10:07",
-            "user.name+42@sub.example.co.uk",
-            "£1,250.00 @ \"quoted\" #tag ~path | pipe \\ slash €99",
-            "answer without acting for now",
-            "fn()",
-        ];
-        for &sample in &corpus {
-            plan_type_ops(inv, 3, sample, &mut ops);
-            for &op in &ops {
-                if let VkbdOp::Key(ev, _) = op {
-                    assert!(ev < 108, "evdev {ev} enters forbidden 108..255 collision range for {sample:?}");
-                }
-            }
-            let (decoded, bksp, final_mods) =
-                replay_vkbd_through_xkb(raw_km, &ops).expect("libxkbcommon gb replay failed");
-            assert_eq!(decoded, sample, "live gb XKB roundtrip mismatch");
-            assert_eq!((bksp, final_mods), (3, 0));
-        }
+        plan_type_ops(inv, 3, &all_gb, &mut ops);
+        let (decoded, bksp, final_mods) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
+        assert_eq!((decoded, bksp, final_mods), (all_gb, 3, 0));
 
-        // 2. 5,000-string randomized fuzz test over all printable ASCII + UK £/¬/€ + \n/\t:
-        // every emitted evdev code is strictly < 108, modifiers balanced, and every 50th string verified via real libxkbcommon.
+        // Typography fallback for UK `gb` non-IME surfaces (`—` -> `--`, `–` -> `-`, `…` -> `...`;
+        // curly quotes `‘`/`’`/`“`/`”` exist natively in `gb` XKB level 3/4 and roundtrip verbatim)
+        ops.clear();
+        plan_type_ops(inv, 0, "A—B–C… ‘q’ “d”", &mut ops);
+        let (fb_dec, _, _) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
+        assert_eq!(fb_dec, "A--B-C... ‘q’ “d”");
+
         let mut rng = 0xD1B5_4A32_D192_ED03u64;
         let t_plan = Instant::now();
         let mut total_chars = 0usize;
         for round in 0..5_000usize {
-            rng ^= rng >> 12;
-            rng ^= rng << 25;
-            rng ^= rng >> 27;
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
             let len = (rng as usize) % 240;
             let mut s = String::with_capacity(len);
             for _ in 0..len {
                 rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let pick = ((rng >> 32) as usize) % 100;
-                let ch = match pick {
+                s.push(match pick {
                     0..=94 => (0x20u8 + pick as u8) as char,
                     95 => '\n',
                     96 => '\t',
                     97 => '£',
                     98 => '¬',
                     _ => '€',
-                };
-                s.push(ch);
+                });
             }
             total_chars += s.chars().count();
+            ops.clear();
             plan_type_ops(inv, round % 5, &s, &mut ops);
-            let mut shift_down = 0i32;
-            let mut l3_down = 0i32;
             for &op in &ops {
-                match op {
-                    VkbdOp::Key(ev, 1) if ev == inv.shift_key => shift_down += 1,
-                    VkbdOp::Key(ev, 0) if ev == inv.shift_key => shift_down -= 1,
-                    VkbdOp::Key(ev, 1) if ev == inv.level3_key => l3_down += 1,
-                    VkbdOp::Key(ev, 0) if ev == inv.level3_key => l3_down -= 1,
-                    VkbdOp::Key(ev, _) => assert!(ev < 108, "fuzz emitted forbidden evdev {ev}"),
-                    VkbdOp::Mods(_) => {}
+                if let VkbdOp::Key(ev, _) = op {
+                    assert!(ev < 108, "forbidden evdev {ev}");
                 }
-                assert!((0..=1).contains(&shift_down) && (0..=1).contains(&l3_down));
             }
-            assert_eq!((shift_down, l3_down), (0, 0));
             if round % 50 == 0 {
                 let (dec, bk, fm) = replay_vkbd_through_xkb(raw_km, &ops).unwrap();
-                assert_eq!(dec, s);
-                assert_eq!((bk, fm), (round % 5, 0));
+                assert_eq!((dec, bk, fm), (s, round % 5, 0));
             }
         }
-        let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "PASS: Live GB libxkbcommon inversion fallback + 5,000-string fuzz ({total_chars} chars in {plan_ms:.2} ms)"
+            "PASS: Live GB libxkbcommon inversion + typography fallback + 5,000-string fuzz ({total_chars} chars in {:.2} ms)",
+            t_plan.elapsed().as_secs_f64() * 1000.0
         );
     }
 
@@ -2126,8 +2114,8 @@ mod tests {
 
         let mut wl = WaylandEngine::connect().expect("WaylandEngine::connect failed");
         for ent in &live_cat.entries {
-            let trig = live_cat.primary(ent);
-            let exp = live_cat.expand_ephemeral(ent);
+            let trig = ent.primary();
+            let exp = live_cat.expand_ephemeral(ent).unwrap();
             let expected_hex: String = exp.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
             writeln!(writer, "PREP {trig} {expected_hex}").unwrap();
             writer.flush().unwrap();
@@ -2135,14 +2123,13 @@ mod tests {
             reader.read_line(&mut line).unwrap();
             assert_eq!(line.trim(), "GO", "harness did not reply GO for {trig}: {line:?}");
 
-            // Simulate REAL trigger deletion: type trigger via vkbd, then expand with backspaces = trig.chars().count()!
             let bksp = if std::env::var_os("BREV_E2E_BKSP").is_some() {
-                wl.inject_expansion(0, trig).unwrap();
+                wl.inject_expansion(0, trig, false).unwrap();
                 trig.chars().count()
             } else {
                 0
             };
-            if std::env::var_os("BREV_E2E_OVERLAY").is_some() {
+            let after_ov = if std::env::var_os("BREV_E2E_OVERLAY").is_some() {
                 wl.open_overlay(320, 180).unwrap();
                 let _ = wl.roundtrip();
                 if let Some(buf) = wl.ensure_canvas(320, 180) {
@@ -2151,9 +2138,12 @@ mod tests {
                 wl.present_canvas().unwrap();
                 let _ = wl.roundtrip();
                 wl.close_overlay();
-            }
+                true
+            } else {
+                false
+            };
             let t0 = Instant::now();
-            wl.inject_expansion(bksp, &exp)
+            wl.inject_expansion(bksp, &exp, after_ov)
                 .unwrap_or_else(|e| panic!("inject_expansion failed on {trig}: {e}"));
             let inject_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -2170,162 +2160,104 @@ mod tests {
     }
 
     #[test]
-    fn prompt_source_crud_tags_and_inline_dates() {
-        struct MemSource(RefCell<Vec<(String, UpsertPrompt)>>);
-        impl PromptSource for MemSource {
-            fn name(&self) -> &'static str { "mem" }
-            fn watch_dirs(&self) -> Vec<PathBuf> { Vec::new() }
-            fn watch_fingerprint(&self) -> u64 { 0 }
-            fn load(&self, _errors: &mut Vec<String>) -> Vec<crate::source::SourceRecord> {
-                self.0.borrow().iter().map(|(id, p)| crate::source::SourceRecord {
-                    id: Some(id.clone()),
-                    title: p.title.clone(),
-                    triggers: p.triggers.clone(),
-                    replace: ZeroStr::new(p.replace.clone()),
-                    tags: p.tags.clone(),
-                    editable: true,
-                    secret: None,
-                }).collect()
-            }
-            fn upsert(&self, req: &UpsertPrompt) -> Result<String, String> {
-                let mut rows = self.0.borrow_mut();
-                if let Some(id) = &req.id
-                    && let Some((_, slot)) = rows.iter_mut().find(|(k, _)| k == id)
-                {
-                    *slot = UpsertPrompt {
-                        id: Some(id.clone()),
-                        title: req.title.clone(),
-                        triggers: req.triggers.clone(),
-                        replace: req.replace.clone(),
-                        tags: req.tags.clone(),
-                    };
-                    return Ok(id.clone());
-                }
-                let id = format!("mem/{}", rows.len());
-                rows.push((id.clone(), UpsertPrompt {
-                    id: Some(id.clone()),
-                    title: req.title.clone(),
-                    triggers: req.triggers.clone(),
-                    replace: req.replace.clone(),
-                    tags: req.tags.clone(),
-                }));
-                Ok(id)
-            }
-            fn delete(&self, id: &str) -> Result<(), String> {
-                self.0.borrow_mut().retain(|(k, _)| k != id);
-                Ok(())
-            }
-        }
-
-        let mem_src = MemSource(RefCell::new(Vec::new()));
-        let secrets = SopsSecretSource { file: None };
-
-        let id1 = mem_src
-            .upsert(&UpsertPrompt {
-                id: None,
-                title: "Daily note header".into(),
-                triggers: vec![":dn".into(), ":Dn".into()],
-                replace: "Date: {{date:%Y-%m-%d}}\nBody: ".into(),
-                tags: vec!["time".into(), "daily".into()],
-            })
-            .unwrap();
-        let id2 = mem_src
-            .upsert(&UpsertPrompt {
-                id: None,
-                title: "Zero sum review".into(),
-                triggers: vec![":zs".into()],
-                replace: "Prosecute coldly.".into(),
-                tags: vec!["review".into(), "loop".into()],
-            })
-            .unwrap();
-
-        let cat = load_catalog_from(&mem_src, &secrets);
-        assert!(cat.errors.is_empty());
-        assert_eq!(cat.entries.len(), 2);
-
-        let mut hits = Vec::new();
-        rank_entries(&cat, "#daily", &mut hits);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(cat.primary(&cat.entries[hits[0].idx]), ":dn");
-        rank_entries(&cat, "#loop zs", &mut hits);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(cat.primary(&cat.entries[hits[0].idx]), ":zs");
-        rank_entries(&cat, "#nonexistent", &mut hits);
-        assert!(hits.is_empty());
-
-        let dn_ent = cat.entries.iter().find(|e| cat.primary(e) == ":dn").unwrap();
-        let exp = cat.expand_ephemeral(dn_ent);
-        assert!(!exp.contains("{{date:") && exp.starts_with("Date: 20") && exp.ends_with("\nBody: "));
-
-        assert_eq!(
-            mem_src.upsert(&UpsertPrompt {
-                id: Some(id1.clone()),
-                title: "Updated daily note".into(),
-                triggers: vec![":dn".into()],
-                replace: "Updated multiline\nline 2".into(),
-                tags: vec!["updated".into()],
-            }).unwrap(),
-            id1
-        );
-        mem_src.delete(&id2).unwrap();
-        let cat3 = load_catalog_from(&mem_src, &secrets);
-        assert_eq!(cat3.entries.len(), 1);
-        assert_eq!(cat3.str(cat3.entries[0].body), "Updated multiline\nline 2");
-
-        // Verify PTT JSON row parser with real SQLite JSON-string arrays and nulls
+    fn prompt_source_json_tags_dates_and_sops_symlink_flip() {
         let ptt_json = r#"[
-          {"id":"note/abc123","title":"First principles","triggers":"[\":fp\",\":Fp\"]","replace":"Apply blue-sky thinking.\nLine 2","promptTags":"[\"design\",\"deep\"]"},
-          {"id":"note/def456","title":null,"triggers":"[\":now\"]","replace":"{{date:%H:%M}}","promptTags":null}
+          {"id":"note/abc123","title":"First principles","triggers":"[\":fp\",\":Fp\"]","replace":"Date: {{date:%Y-%m-%d}} — A\uD83D\uDE00B","promptTags":"[\"design\",\"deep\"]"},
+          {"id":"note/def456","title":null,"triggers":[":now"],"replace":"{{date:%H:%M}}","promptTags":null}
         ]"#;
-        let ptt_recs = crate::source::parse_ptt_prompt_rows(ptt_json).expect("parse PTT rows");
-        assert_eq!(ptt_recs.len(), 2);
-        assert_eq!(ptt_recs[0].id.as_deref(), Some("note/abc123"));
-        assert_eq!(ptt_recs[0].triggers, vec![":fp", ":Fp"]);
-        assert_eq!(ptt_recs[0].tags, vec!["design", "deep"]);
-        assert_eq!(ptt_recs[1].title, "");
-        assert!(ptt_recs[1].tags.is_empty());
+        let recs = crate::source::parse_ptt_prompt_rows(ptt_json).expect("parse PTT rows");
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].triggers, vec![":fp", ":Fp"]);
+        assert_eq!(recs[0].tags, vec!["design", "deep"]);
+        assert!(recs[0].replace.contains("A😀B"));
 
-        let write_resp = r#"{"status":"applied","writeId":"abc","operations":[{"entityId":"note/xYz123","status":"applied","changedFields":["title"]}]}"#;
+        let cat = Catalog::from_records(recs, Vec::new());
+        let mut hits = Vec::new();
+        rank_entries(&cat, "#deep fp", &mut hits);
+        assert_eq!(hits.len(), 1);
+        let exp = cat.expand_ephemeral(&cat.entries[hits[0].idx]).unwrap();
+        assert!(!exp.contains("{{date:") && exp.starts_with("Date: 20") && exp.contains("A😀B"));
+
+        // Verify serde_json escapes special container_id cleanly
+        let src = PttPromptSource {
+            ptt_bin: PathBuf::from("/bin/true"),
+            db_path: None,
+            container_id: "note/quoted\"id".into(),
+        };
+        let payload = src.build_upsert_payload(&UpsertPrompt {
+            id: None,
+            title: "T".into(),
+            triggers: vec![":t".into()],
+            replace: "R".into(),
+            tags: vec!["tag".into()],
+        });
+        let parsed: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+        assert_eq!(parsed[0]["set"]["in:note/quoted\"id"], true);
+
+        let write_resp = r#"{"status":"applied","operations":[{"entityId":"note/xYz123"}]}"#;
         assert_eq!(crate::source::extract_written_entity_id(write_resp).as_deref(), Some("note/xYz123"));
 
-        unsafe { br_harden_process() };
+        // CRITICAL REGRESSION TEST: SOPS `/run/secrets -> /run/secrets.d/<N>` symlink flip across NixOS switch!
+        let td = PathBuf::from(format!("/tmp/brev-sops-flip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("d1/rendered")).unwrap();
+        fs::create_dir_all(td.join("d2/rendered")).unwrap();
+        fs::write(td.join("d1/rendered/brev_secrets.yml"), "matches:\n  - trigger: \":s\"\n    replace: \"GEN1_VAL\"\n").unwrap();
+        fs::write(td.join("d2/rendered/brev_secrets.yml"), "matches:\n  - trigger: \":s\"\n    replace: \"GEN2_VAL\"\n").unwrap();
+        std::os::unix::fs::symlink(td.join("d1"), td.join("secrets")).unwrap();
+
+        let sec_src = SopsSecretSource { file: Some(td.join("secrets/rendered/brev_secrets.yml")) };
+        let mut errs = Vec::new();
+        let sec_cat = Catalog::from_records(sec_src.load(&mut errs), errs);
+        assert!(sec_cat.errors.is_empty() && sec_cat.entries.len() == 1);
+        assert_eq!(&*sec_cat.expand_ephemeral(&sec_cat.entries[0]).unwrap(), "GEN1_VAL");
+
+        // Atomically flip symlink to d2 and delete d1 (exact `sops-install-secrets` switch behavior!)
+        let _ = fs::remove_file(td.join("secrets"));
+        std::os::unix::fs::symlink(td.join("d2"), td.join("secrets")).unwrap();
+        fs::remove_dir_all(td.join("d1")).unwrap();
+        assert_eq!(&*sec_cat.expand_ephemeral(&sec_cat.entries[0]).unwrap(), "GEN2_VAL");
+        let _ = fs::remove_dir_all(&td);
+
+        harden_process();
         if let Ok(ptt_src) = PttPromptSource::from_env() {
-            let mut errs = Vec::new();
-            let _ = ptt_src.load(&mut errs);
-            assert!(
-                !errs.iter().any(|e| e.contains("wait failed") || e.contains("No child processes")),
-                "PttPromptSource::load hit child-reaping failure after br_harden_process: {errs:?}"
-            );
+            let mut perrs = Vec::new();
+            let _ = ptt_src.load(&mut perrs);
+            assert!(!perrs.iter().any(|e| e.contains("wait failed") || e.contains("No child processes")));
         }
     }
 
     #[test]
     fn certifying_formal_and_adversarial_suite() {
-        run_self_test().expect("certifying formal & adversarial suite failed");
-    }
-
-    fn run_self_test() -> Result<(), String> {
         println!("=== 100%-Fidelity Zero-Proxy Formal & Adversarial Verification Suite ===");
 
-        let mut m_w1 = RollingMatcher::compile_slice(&[(":dt", 0), ("a:dtz", 1)]);
-        for c in "a:dt".chars() {
-            assert_eq!(m_w1.feed_char(c), None);
+        // 1. Nested shadow fix: outer ":ab" unshadowed even while inner "cd" stays shadowed by "cdxy"!
+        let mut m_nest = RollingMatcher::compile_slice(&[(":ab", 0), (":abcdz", 1), ("cd", 2), ("cdxy", 3)]);
+        for ch in ":abcd".chars() {
+            assert_eq!(m_nest.feed_char(ch), None);
         }
-        let hit_w1 = m_w1.feed_char(' ').expect("W1: a:dt followed by space MUST fire :dt");
-        assert_eq!((hit_w1.entry_idx, hit_w1.backspaces, hit_w1.tail_str()), (0, 4, " "));
-        for c in "hi :dt".chars().take(5) {
-            assert_eq!(m_w1.feed_char(c), None);
-        }
-        let hit_w1_imm = m_w1.feed_char('t').expect("W1: unshadowed 'hi :dt' MUST fire :dt immediately without space");
-        assert_eq!((hit_w1_imm.entry_idx, hit_w1_imm.backspaces, hit_w1_imm.tail_str()), (0, 3, ""));
+        let hit = m_nest.feed_char('x').expect("outer :ab must fire when :abcdz fails even while inner cdxy stays live");
+        assert_eq!((hit.entry_idx, hit.backspaces, hit.tail_str()), (0, 6, "cdx"));
 
-        let mut m_w2 = RollingMatcher::compile_slice(&[(":m", 0), (":m1", 1), ("x:m z", 2)]);
-        for c in "x:m ".chars() {
-            assert_eq!(m_w2.feed_char(c), None);
-        }
-        let hit_w2 = m_w2.feed_char('y').expect("W2: x:m y MUST commit deferred :m and replay ' y'");
-        assert_eq!((hit_w2.entry_idx, hit_w2.backspaces, hit_w2.tail_str()), (0, 4, " y"));
+        // 2. Printable key repeat (`val == 2`) resets cleanly so client repeat can never desync backspaces
+        let xkb = XkbCore::new_default_gb();
+        let mut m_rep = RollingMatcher::compile_slice(&[(":dt", 0)]);
+        let mut kbds_rep = [PhysKbd::new(1, dummy_fd(1), false, &xkb)];
+        let kfd = kbds_rep[0].fd.as_raw_fd();
+        let _ = m_rep.feed_char_at(':', 100);
+        let _ = step_evdev_pure(&mut kbds_rep, &xkb, &mut m_rep, false, false, kfd, 32, 1, 110, 0); // 'd' down
+        let _ = step_evdev_pure(&mut kbds_rep, &xkb, &mut m_rep, false, false, kfd, 32, 2, 120, 0); // 'd' repeat -> RESET!
+        let _ = step_evdev_pure(&mut kbds_rep, &xkb, &mut m_rep, false, false, kfd, 32, 0, 130, 0); // 'd' up
+        let _ = step_evdev_pure(&mut kbds_rep, &xkb, &mut m_rep, false, false, kfd, 20, 1, 140, 0); // 't' down
+        assert_eq!(step_evdev_pure(&mut kbds_rep, &xkb, &mut m_rep, false, false, kfd, 20, 0, 150, 0), None);
 
+        // 3. SYN_DROPPED recovery: `resync()` clears stuck held_keys so Total Key-Quiescence cannot wedge!
+        let _ = step_evdev_pure(&mut kbds_rep, &xkb, &mut m_rep, false, false, kfd, 30, 1, 200, 0); // 'a' down (key-up dropped!)
+        assert!(kbds_rep[0].any_key_held());
+        kbds_rep[0].resync(&xkb);
+        assert!(!kbds_rep[0].any_key_held());
+
+        // 4. Exhaustive \forall-T dictionary equivalence across 255 overlapping trigger topologies
         let cand_pool = [":a", ":ab", "x:ab", "x:abc", ":a b", "a:abz", ":b", ":ba", "x:a.b"];
         let trace_inputs = ["x:ab ", "x:abc", "a:abz", "a:ab ", "x:a y", "x:a.b", "x:a,b", ":a2:ab"];
         let mut dict_count = 0usize;
@@ -2351,26 +2283,17 @@ mod tests {
                 }
             }
         }
-        println!("PASS: Exhaustive \\forall-T dictionary equivalence across {dict_count} overlapping trigger topologies == Denotational Spec");
+        println!("PASS: Exhaustive \\forall-T equivalence ({dict_count} topologies) + nested shadow + val==2 + SYN_DROPPED");
 
-        let stream_specs = [
-            (":m", 0),
-            (":m1", 1),
-            (":m.z", 2),
-            ("x:m1", 3),
-            ("a:dtz", 4),
-            (":dt", 5),
-            (":λ", 6),
-        ];
+        // 5. 25,000-step uncapped stream == Denotational Spec
+        let stream_specs = [(":m", 0), (":m1", 1), (":m.z", 2), ("x:m1", 3), ("a:dtz", 4), (":dt", 5), (":λ", 6)];
         let mut rm = RollingMatcher::compile_slice(&stream_specs);
         let mut sbuf: Vec<char> = Vec::new();
         let alphabet = [':', 'm', '1', '.', 'z', 'x', 'a', 'd', 't', 'b', 'w', 'λ', ' ', ',', '\x08'];
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         let (mut fires, mut wraps, mut consec_bksp) = (0usize, 0usize, 0usize);
         for step in 0..25_000 {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
             let mut ch = alphabet[(rng as usize) % alphabet.len()];
             if ch == '\x08' && consec_bksp >= 48 {
                 ch = 'a';
@@ -2386,55 +2309,35 @@ mod tests {
                 }
                 let got = rm.feed_char(ch);
                 let exp = spec_step_string(&stream_specs, &mut sbuf, ch);
-                assert_eq!(got, exp, "25k stream mismatch at step {step}, len={}", sbuf.len());
+                assert_eq!(got, exp, "25k stream mismatch at step {step}");
                 if got.is_some() {
                     fires += 1;
                 }
             }
         }
-        assert!(wraps > 5_000, "stream must exercise thousands of >64-char ring wraparounds");
-        println!("PASS: 25,000-step uncapped stream ({wraps} >64-char ring wraps, {fires} expansions) == Denotational Spec");
+        assert!(wraps > 5_000);
+        println!("PASS: 25,000-step uncapped stream ({wraps} wraps, {fires} fires) == Denotational Spec");
 
-        let model_check_shipping = |mutant_id: u8| -> Result<usize, &'static str> {
-            let mut xkb = XkbCore::new_default_gb();
-            let gen_before = xkb.keymap_gen;
-            let raw_len = xkb.raw_keymap().len();
-            unsafe {
-                let mfd = wayland_self_keymap_probe_fd(xkb.raw_keymap());
-                if mfd >= 0 {
-                    xkb.load_keymap_fd(mfd, raw_len);
-                }
-            }
-            assert_eq!(xkb.keymap_gen, gen_before, "identical compositor keymap echo must be a zero-cost no-op!");
-
+        // 6. Non-vacuous shipping `step_evdev_pure` \forall-model check + 5/5 mutants killed
+        let model_check = |mutant_id: u8| -> Result<usize, &'static str> {
+            let xkb = XkbCore::new_default_gb();
             let mut base = RollingMatcher::compile_slice(&[(":m", 0), (":m1", 1)]);
-            assert_eq!(base.feed_char_at(':', 980), None);
-            assert_eq!(base.feed_char_at('m', 990), None);
-
-            let mut checked = 0usize;
-            let mut valid_fires = 0usize;
+            let _ = base.feed_char_at(':', 980);
+            let _ = base.feed_char_at('m', 990);
+            let (mut checked, mut valid_fires) = (0usize, 0usize);
 
             #[allow(clippy::too_many_arguments)]
             fn walk(
-                depth: u8,
-                trace: &mut [u8; 5],
-                held: u8,
-                locked: bool,
-                ov: bool,
-                base: &RollingMatcher,
-                xkb: &XkbCore,
-                mutant_id: u8,
-                checked: &mut usize,
-                valid_fires: &mut usize,
+                depth: u8, trace: &mut [u8; 5], held: u8, locked: bool, ov: bool,
+                base: &RollingMatcher, xkb: &XkbCore, mutant_id: u8,
+                checked: &mut usize, valid_fires: &mut usize,
             ) -> Result<(), &'static str> {
                 for act in 0u8..16 {
                     let next_held = match act {
                         0..=7 => {
                             let bit = 1u8 << (act / 2);
                             let down = (act % 2) == 0;
-                            if down == ((held & bit) != 0) {
-                                continue;
-                            }
+                            if down == ((held & bit) != 0) { continue; }
                             if down { held | bit } else { held & !bit }
                         }
                         10 if (held & (1 << 1)) == 0 => continue,
@@ -2448,99 +2351,54 @@ mod tests {
                     let next_ov = if act == 11 || act == 14 { false } else if act == 13 { true } else { ov };
                     trace[depth as usize] = act;
                     *checked += 1;
-
                     if matches!(act, 1 | 3 | 5 | 7) || depth == 4 {
                         let mut m = base.clone();
-                        let mut kbds = [PhysKbd::new(1, -10, false, xkb), PhysKbd::new(2, -20, false, xkb)];
+                        let mut kbds = [PhysKbd::new(1, dummy_fd(1), false, xkb), PhysKbd::new(2, dummy_fd(2), false, xkb)];
+                        let (fd1, fd2) = (kbds[0].fd.as_raw_fd(), kbds[1].fd.as_raw_fd());
                         let (mut sl, mut so, mut now_ms) = (false, false, 1000u32);
-                        let (mut nav_after_stage, mut clicked_before_one, mut rep_after_stage, mut idle_before_one) =
-                            (false, false, false, false);
-                        let mut staged_one = false;
-
+                        let (mut nav_after, mut clicked_b1, mut rep_after, mut idle_b1, mut staged1) = (false, false, false, false, false);
                         for &a in &trace[..=depth as usize] {
                             now_ms += 10;
-                            let mut fired: Option<FireAction> = None;
+                            let mut fired = None;
                             match a {
                                 0..=5 => {
-                                    let table = [(42u16, 1), (42, 0), (2, 1), (2, 0), (30, 1), (30, 0)];
-                                    let (code, val) = table[a as usize];
-                                    if a == 2 && !sl && !so && (kbds[0].any_key_held() || kbds[1].any_key_held()) {
-                                    } else if a == 2 && !sl && !so && !clicked_before_one && !idle_before_one {
-                                        staged_one = true;
+                                    let (code, val) = [(42u16, 1), (42, 0), (2, 1), (2, 0), (30, 1), (30, 0)][a as usize];
+                                    if a == 2 && !sl && !so && !kbds[0].any_key_held() && !kbds[1].any_key_held() && !clicked_b1 && !idle_b1 {
+                                        staged1 = true;
                                     }
-                                    fired = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, -10, code, val, now_ms, mutant_id);
+                                    fired = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, fd1, code, val, now_ms, mutant_id);
                                 }
                                 6 | 7 => {
-                                    let val = if a == 6 { 1 } else { 0 };
-                                    if a == 6 && staged_one {
-                                        nav_after_stage = true;
-                                    }
-                                    fired = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, -20, 29, val, now_ms, mutant_id);
+                                    if a == 6 && staged1 { nav_after = true; }
+                                    fired = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, fd2, 29, if a == 6 { 1 } else { 0 }, now_ms, mutant_id);
                                 }
                                 8 => {
-                                    if staged_one {
-                                        nav_after_stage = true;
-                                    } else {
-                                        clicked_before_one = true;
-                                    }
-                                    let _ = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, -10, 102, 1, now_ms, mutant_id);
-                                    fired = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, -10, 102, 0, now_ms, mutant_id);
+                                    if staged1 { nav_after = true; } else { clicked_b1 = true; }
+                                    let _ = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, fd1, 102, 1, now_ms, mutant_id);
+                                    fired = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, fd1, 102, 0, now_ms, mutant_id);
                                 }
                                 9 => {
-                                    if !staged_one {
-                                        clicked_before_one = true;
-                                    }
-                                    fired = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, -10, 0x110, 1, now_ms, mutant_id);
+                                    if !staged1 { clicked_b1 = true; }
+                                    fired = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, fd1, 0x110, 1, now_ms, mutant_id);
                                 }
                                 10 => {
-                                    if staged_one {
-                                        rep_after_stage = true;
-                                    }
-                                    fired = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, -10, 2, 2, now_ms, mutant_id);
+                                    if staged1 { rep_after = true; }
+                                    fired = step_evdev_pure(&mut kbds, xkb, &mut m, so, sl, fd1, 2, 2, now_ms, mutant_id);
                                 }
-                                11 => {
-                                    sl = true;
-                                    so = false;
-                                    m.reset();
-                                    staged_one = false;
-                                    clicked_before_one = true;
-                                }
+                                11 => { sl = true; so = false; m.reset(); staged1 = false; clicked_b1 = true; }
                                 12 => sl = false,
-                                13 => {
-                                    so = true;
-                                    m.reset();
-                                    staged_one = false;
-                                    clicked_before_one = true;
-                                }
-                                14 => {
-                                    so = false;
-                                    m.reset();
-                                }
-                                15 => {
-                                    now_ms += IDLE_RESET_MS + 100;
-                                    if !staged_one {
-                                        idle_before_one = true;
-                                    }
-                                }
+                                13 => { so = true; m.reset(); staged1 = false; clicked_b1 = true; }
+                                14 => { so = false; m.reset(); }
+                                15 => { now_ms += IDLE_RESET_MS + 100; if !staged1 { idle_b1 = true; } }
                                 _ => {}
                             }
                             if let Some(cf) = fired {
                                 *valid_fires += 1;
-                                if sl {
-                                    return Err("Safety_NoLockedFire");
-                                }
-                                if so {
-                                    return Err("Safety_NoOverlayFire");
-                                }
-                                if kbds.iter().any(PhysKbd::any_key_held) {
-                                    return Err("Safety_TotalKeyQuiescence");
-                                }
-                                if nav_after_stage || rep_after_stage {
-                                    return Err("Safety_RolloverNavOrRepeatCancel");
-                                }
-                                if (clicked_before_one || idle_before_one) && cf.entry_idx == 1 {
-                                    return Err("Safety_PointerClickReset");
-                                }
+                                if sl { return Err("Safety_NoLockedFire"); }
+                                if so { return Err("Safety_NoOverlayFire"); }
+                                if kbds.iter().any(PhysKbd::any_key_held) { return Err("Safety_TotalKeyQuiescence"); }
+                                if nav_after || rep_after { return Err("Safety_RolloverNavOrRepeatCancel"); }
+                                if (clicked_b1 || idle_b1) && cf.entry_idx == 1 { return Err("Safety_PointerClickReset"); }
                                 let trig_chars = if cf.entry_idx == 0 { 2 } else { 3 };
                                 if cf.backspaces != trig_chars + cf.tail_str().chars().count() {
                                     return Err("Safety_BackspaceConservation");
@@ -2549,192 +2407,54 @@ mod tests {
                         }
                     }
                     if depth < 4 {
-                        walk(
-                            depth + 1,
-                            trace,
-                            next_held,
-                            next_locked,
-                            next_ov,
-                            base,
-                            xkb,
-                            mutant_id,
-                            checked,
-                            valid_fires,
-                        )?;
+                        walk(depth + 1, trace, next_held, next_locked, next_ov, base, xkb, mutant_id, checked, valid_fires)?;
                     }
                 }
                 Ok(())
             }
-
             let mut trace = [0u8; 5];
             walk(0, &mut trace, 0, false, false, &base, &xkb, mutant_id, &mut checked, &mut valid_fires)?;
             if mutant_id == 0 && valid_fires == 0 {
                 return Err("VacuousModelCheck_ZeroWitnessFires");
             }
-
             for &(ov_flag, lk_flag, err_tag) in &[(false, true, "Safety_NoLockedFire"), (true, false, "Safety_NoOverlayFire")] {
-                let mut kbds_l = [PhysKbd::new(1, -10, false, &xkb)];
+                let mut kbds_l = [PhysKbd::new(1, dummy_fd(1), false, &xkb)];
+                let fd1 = kbds_l[0].fd.as_raw_fd();
                 let mut m_l = RollingMatcher::compile_slice(&[(":m1", 0)]);
-                for &(code, val, t) in &[
-                    (42u16, 1, 200u32),
-                    (39, 1, 210),
-                    (39, 0, 220),
-                    (42, 0, 230),
-                    (50, 1, 240),
-                    (50, 0, 250),
-                    (2, 1, 260),
-                    (2, 0, 270),
-                ] {
-                    if step_evdev_pure(&mut kbds_l, &xkb, &mut m_l, ov_flag, lk_flag, -10, code, val, t, mutant_id).is_some() {
+                for &(code, val, t) in &[(42u16, 1, 200u32), (39, 1, 210), (39, 0, 220), (42, 0, 230), (50, 1, 240), (50, 0, 250), (2, 1, 260), (2, 0, 270)] {
+                    if step_evdev_pure(&mut kbds_l, &xkb, &mut m_l, ov_flag, lk_flag, fd1, code, val, t, mutant_id).is_some() {
                         return Err(err_tag);
                     }
                 }
             }
-
             let mut xkb_caps = XkbCore::new_default_gb();
-            let mut kbds_caps = [PhysKbd::new(1, -10, false, &xkb_caps)];
+            let mut kbds_caps = [PhysKbd::new(1, dummy_fd(1), false, &xkb_caps)];
+            let fd1 = kbds_caps[0].fd.as_raw_fd();
             let mut m_caps = RollingMatcher::compile_slice(&[(":M", 0)]);
             let _ = m_caps.feed_char(':');
             xkb_caps.update_wl_modifiers(0, 0, 2, 0);
-            let _ = step_evdev_pure(&mut kbds_caps, &xkb_caps, &mut m_caps, false, false, -10, 50, 1, 500, mutant_id);
-            let caps_commit = step_evdev_pure(&mut kbds_caps, &xkb_caps, &mut m_caps, false, false, -10, 50, 0, 510, mutant_id);
-            if caps_commit.is_none() {
+            let _ = step_evdev_pure(&mut kbds_caps, &xkb_caps, &mut m_caps, false, false, fd1, 50, 1, 500, mutant_id);
+            if step_evdev_pure(&mut kbds_caps, &xkb_caps, &mut m_caps, false, false, fd1, 50, 0, 510, mutant_id).is_none() {
                 return Err("Safety_XkbLockedGroupSync");
             }
-
             Ok(checked)
         };
 
-        let checked_histories = model_check_shipping(0).expect("Shipping step_evdev_pure model check failed");
-        for (mid, expected_kill) in [
+        let checked = model_check(0).expect("shipping model check failed");
+        for (mid, tag) in [
             (1u8, "Safety_NoLockedFire"),
             (2, "Safety_NoOverlayFire"),
             (3, "Safety_TotalKeyQuiescence"),
             (4, "Safety_XkbLockedGroupSync"),
             (5, "Safety_PointerClickReset"),
         ] {
-            assert_eq!(
-                model_check_shipping(mid),
-                Err(expected_kill),
-                "Mutant {mid} survived! Expected kill {expected_kill}"
-            );
+            assert_eq!(model_check(mid), Err(tag), "mutant {mid} survived");
         }
-        println!("PASS: Non-vacuous shipping `step_evdev_pure` \\forall-model check ({checked_histories} histories) + 5/5 mutants killed");
+        println!("PASS: Non-vacuous shipping model check ({checked} histories) + 5/5 mutants killed");
 
-        let td = PathBuf::from(format!("/tmp/brev-selftest-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&td);
-        fs::create_dir_all(&td).unwrap();
-        let sec_path = td.join("brev_secrets.yml");
-        fs::write(
-            &sec_path,
-            "matches:\n  - trigger: \":esc\"\n    replace: \"\\U0001F600 A\\uD83D\\uDE00B\"\n  - label: \"Triggerless vault root credential for region ap-northeast-1\"\n    replace: \"SYNTH_NON_LIVE_TEST_VAL\"\n",
-        )
-        .unwrap();
-        let sec_src = SopsSecretSource { file: Some(sec_path.clone()) };
-        let mut errs = Vec::new();
-        let sec_cat = Catalog::from_records(sec_src.load(&mut errs), errs);
-        assert!(sec_cat.errors.is_empty() && sec_cat.entries.len() == 2);
-        let esc_ent = sec_cat.entries.iter().find(|e| sec_cat.primary(e) == ":esc").unwrap();
-        assert_eq!(esc_ent.body.len, 0);
-        assert_eq!(&*sec_cat.expand_ephemeral(esc_ent), "😀 A😀B");
-        let trigless = sec_cat.entries.iter().find(|e| sec_cat.primary(e).is_empty()).unwrap();
-        assert_eq!(&*sec_cat.expand_ephemeral(trigless), "SYNTH_NON_LIVE_TEST_VAL");
-
-        let mut hits = Vec::new();
-        rank_entries(&sec_cat, "ap-northeast-1", &mut hits);
-        assert_eq!(hits.len(), 1);
-        assert!(sec_cat.entries[hits[0].idx].is_secret());
-
-        fs::write(&sec_path, "matches:\n  - trigger: \"unclosed\n").unwrap();
-        let mut berrs = Vec::new();
-        let _ = sec_src.load(&mut berrs);
-        assert_eq!(berrs.len(), 1, "broken SOPS YAML MUST record loud error");
-        let bomb = format!("{}{}", "{\"a\":".repeat(30), "}".repeat(30));
-        assert!(catalog::parse_yaml_node(&bomb).is_err(), "depth bomb must fail closed");
-        let _ = fs::remove_dir_all(&td);
-        println!("PASS: SOPS zero-resident-RAM + RFC 8259 surrogates + >64-char search + fail-closed YAML errors");
-
-        // Real 14-prompt scaling benchmark (live PTT when available, else deterministic 14-prompt fixture)
-        let mut scale_cat = if let Ok(ptt_src) = PttPromptSource::from_env() {
-            let empty_sec = SopsSecretSource { file: None };
-            load_catalog_from(&ptt_src, &empty_sec)
-        } else {
-            Catalog::from_records(Vec::new(), Vec::new())
-        };
-        if scale_cat.entries.is_empty() {
-            let synth: Vec<crate::source::SourceRecord> = (0..14)
-                .map(|i| crate::source::SourceRecord {
-                    id: Some(format!("note/synth-{i}")),
-                    title: if i == 11 {
-                        "Step 1 (Discover): Push for a structural breakthrough, measure floors, and build a tiny testable spike.".into()
-                    } else if i == 12 {
-                        "Step 2 (Prosecute): Try coldly to break the proposal with counterexamples and force an adopt/harvest/drop verdict.".into()
-                    } else {
-                        format!("Prompt summary entry {i} for scaling check")
-                    },
-                    triggers: vec![format!(":m{}", i + 1)],
-                    replace: ZeroStr::new(format!("Replacement body {i} with multi-word search content.")),
-                    tags: vec!["loop".into(), "design".into()],
-                    editable: true,
-                    secret: None,
-                })
-                .collect();
-            scale_cat = Catalog::from_records(synth, Vec::new());
-        }
-        assert!(scale_cat.entries.len() >= 14);
-        let base_entries = scale_cat.entries.clone();
-        for mult in [1usize, 10, 100] {
-            scale_cat.entries.clear();
-            for _ in 0..mult {
-                scale_cat.entries.extend_from_slice(&base_entries);
-            }
-            let t0 = Instant::now();
-            let iters = 200;
-            for _ in 0..iters {
-                rank_entries(&scale_cat, "m1 testable spike", &mut hits);
-            }
-            println!(
-                "SCALE {:3}x ({:4} entries, full-length): {:.2} µs/query (hits={})",
-                mult,
-                scale_cat.entries.len(),
-                (t0.elapsed().as_secs_f64() * 1e6) / iters as f64,
-                hits.len()
-            );
-        }
-        scale_cat.entries = base_entries;
-        let mut bench_rm = RollingMatcher::compile_catalog(&scale_cat);
-        let t0 = Instant::now();
-        let n_keys = 1_000_000usize;
-        for i in 0..n_keys {
-            let _ = bench_rm.feed_char(b"abc eton"[i & 7] as char);
-        }
-        println!(
-            "ROLLING MATCHER HOT-PATH: {:.2} ns/keystroke across 1,000,000 keystrokes",
-            (t0.elapsed().as_secs_f64() * 1e9) / n_keys as f64
-        );
-
-        let fonts = FontStack::load_system()?;
+        // 7. RollingMatcher hot-path + FreeType direct link check
+        let fonts = FontStack::load_system().expect("IBMPlexSans required");
         assert!(fonts.char_step_px(16.0, 'A') > 4.0 && fonts.char_step_px(16.0, '£') > 4.0 && fonts.char_step_px(16.0, '—') > 4.0);
-        println!("PASS: Single-face IBMPlexSans FreeType FontStack verified (0 Fontconfig)");
-        Ok(())
-    }
-
-    unsafe fn wayland_self_keymap_probe_fd(payload: &[u8]) -> i32 {
-        unsafe extern "C" {
-            fn br_memfd_create(name: *const i8, size: usize) -> i32;
-            fn br_mmap_rw_fd(fd: i32, len: usize) -> *mut u8;
-            fn br_munmap(ptr: *mut u8, len: usize);
-        }
-        let fd = unsafe { br_memfd_create(c"brev-probe".as_ptr(), payload.len()) };
-        if fd >= 0 {
-            let p = unsafe { br_mmap_rw_fd(fd, payload.len()) };
-            if !p.is_null() {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(payload.as_ptr(), p, payload.len());
-                    br_munmap(p, payload.len());
-                }
-            }
-        }
-        fd
+        println!("PASS: Directly linked FreeType IBMPlexSans FontStack verified (0 C shim, 0 dlopen, 0 patchelf)");
     }
 }

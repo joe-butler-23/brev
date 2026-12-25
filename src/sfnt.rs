@@ -1,25 +1,13 @@
-use std::ffi::{CString, c_void};
+use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::ptr;
 
-unsafe extern "C" {
-    fn br_ft_open_face(path: *const i8, upm_out: *mut i32, asc_out: *mut i32) -> *mut c_void;
-    fn br_ft_close_face(face: *mut c_void);
-    fn br_ft_glyph_id(face: *mut c_void, cp: u32) -> u32;
-    fn br_ft_glyph_advance_u(face: *mut c_void, gid: u32) -> u32;
-    fn br_ft_render_direct(
-        face: *mut c_void,
-        gid: u32,
-        size_26_6: u32,
-        sub_bin: u8,
-        xmin_out: *mut i32,
-        ymin_out: *mut i32,
-        w_out: *mut u32,
-        h_out: *mut u32,
-        pitch_out: *mut i32,
-        adv_out: *mut f32,
-    ) -> *const u8;
-}
+use freetype_sys::{
+    FT_Done_Face, FT_Done_FreeType, FT_Face, FT_Get_Char_Index, FT_Init_FreeType, FT_LOAD_NO_SCALE, FT_LOAD_RENDER,
+    FT_LOAD_TARGET_LIGHT, FT_Library, FT_Load_Glyph, FT_Long, FT_New_Face, FT_PIXEL_MODE_GRAY, FT_Pos,
+    FT_Request_Size, FT_SIZE_REQUEST_TYPE_NOMINAL, FT_Set_Transform, FT_Size_RequestRec, FT_UInt, FT_ULong, FT_Vector,
+};
 
 #[derive(Clone, Copy, Default)]
 pub struct GlyphSlot {
@@ -32,9 +20,10 @@ pub struct GlyphSlot {
     pub alpha_off: u32,
 }
 
-/// Single-face `IBMPlexSans-Regular.otf` FreeType renderer (covers 100% of ASCII + UK/UI glyphs, 0 Fontconfig).
+/// Single-face `IBMPlexSans-Regular.otf` FreeType renderer (directly linked via `freetype-sys`, 0 C shim).
 pub struct FontStack {
-    ft: *mut c_void,
+    lib: FT_Library,
+    face: FT_Face,
     ascii_gid: [u16; 128],
     ascii_adv: [u16; 128],
     pub inv_upm: f32,
@@ -46,27 +35,45 @@ pub struct FontStack {
 impl FontStack {
     fn open(path: &Path) -> Option<Self> {
         let cs = CString::new(path.to_str()?).ok()?;
-        let (mut upm, mut asc) = (1000i32, 800i32);
-        let ft = unsafe { br_ft_open_face(cs.as_ptr(), &mut upm, &mut asc) };
-        if ft.is_null() {
+        let mut lib: FT_Library = ptr::null_mut();
+        if unsafe { FT_Init_FreeType(&mut lib) } != 0 || lib.is_null() {
             return None;
         }
+        let mut face: FT_Face = ptr::null_mut();
+        if unsafe { FT_New_Face(lib, cs.as_ptr(), 0, &mut face) } != 0 || face.is_null() {
+            unsafe { FT_Done_FreeType(lib) };
+            return None;
+        }
+        let upm = unsafe { (*face).units_per_EM }.max(1) as f32;
+        let asc = unsafe { (*face).ascender } as f32;
+
         let mut ascii_gid = [0u16; 128];
         let mut ascii_adv = [0u16; 128];
         for cp in 0..128usize {
-            let gid = unsafe { br_ft_glyph_id(ft, cp as u32) };
-            ascii_gid[cp] = gid as u16;
-            ascii_adv[cp] = (unsafe { br_ft_glyph_advance_u(ft, gid) }).min(u16::MAX as u32) as u16;
+            let gid = unsafe { FT_Get_Char_Index(face, cp as FT_ULong) };
+            ascii_gid[cp] = gid.min(u16::MAX as u32) as u16;
+            let adv = Self::unscaled_advance(face, gid);
+            ascii_adv[cp] = adv.min(u16::MAX as u32) as u16;
         }
         Some(Self {
-            ft,
+            lib,
+            face,
             ascii_gid,
             ascii_adv,
-            inv_upm: 1.0 / upm.max(1) as f32,
-            ascent: asc as f32,
+            inv_upm: 1.0 / upm,
+            ascent: asc,
             slots: vec![GlyphSlot::default(); 4096],
             alpha_arena: Vec::with_capacity(64 * 1024),
         })
+    }
+
+    #[inline]
+    fn unscaled_advance(face: FT_Face, gid: FT_UInt) -> u32 {
+        if unsafe { FT_Load_Glyph(face, gid, FT_LOAD_NO_SCALE) } != 0 {
+            return 0;
+        }
+        let adv = unsafe { (*(*face).glyph).metrics.horiAdvance };
+        adv.max(0) as u32
     }
 
     pub fn load_system() -> Result<Self, String> {
@@ -95,7 +102,7 @@ impl FontStack {
         if cp < 128 {
             self.ascii_gid[cp as usize] as u32
         } else {
-            unsafe { br_ft_glyph_id(self.ft, cp) }
+            unsafe { FT_Get_Char_Index(self.face, cp as FT_ULong) }
         }
     }
 
@@ -106,7 +113,7 @@ impl FontStack {
             return self.ascii_adv[cp as usize] as f32 * (px_size * self.inv_upm);
         }
         let gid = self.glyph_id(ch);
-        (unsafe { br_ft_glyph_advance_u(self.ft, gid) }) as f32 * (px_size * self.inv_upm)
+        Self::unscaled_advance(self.face, gid) as f32 * (px_size * self.inv_upm)
     }
 
     pub fn measure_px(&self, px_size: f32, s: &str) -> f32 {
@@ -140,54 +147,53 @@ impl FontStack {
         }
 
         let gid = self.glyph_id(ch);
-        let (mut xmin, mut ymin, mut w, mut h, mut pitch, mut adv) = (0i32, 0i32, 0u32, 0u32, 0i32, 0.0f32);
-        let buf_ptr = unsafe {
-            br_ft_render_direct(
-                self.ft,
-                gid,
-                s26,
-                sb,
-                &mut xmin,
-                &mut ymin,
-                &mut w,
-                &mut h,
-                &mut pitch,
-                &mut adv,
-            )
+        let mut req = FT_Size_RequestRec {
+            size_request_type: FT_SIZE_REQUEST_TYPE_NOMINAL,
+            width: 0,
+            height: s26 as FT_Long,
+            horiResolution: 0,
+            vertResolution: 0,
         };
+        let mut delta = FT_Vector { x: (sb as FT_Pos) * 16, y: 0 };
 
+        let (mut xmin, mut ymin, mut w, mut h, mut adv) = (0i32, 0i32, 0u16, 0u16, 0.0f32);
         if self.alpha_arena.len() > (512 << 10) {
             self.alpha_arena.clear();
             self.slots.fill(GlyphSlot::default());
         }
-
         let alpha_off = self.alpha_arena.len() as u32;
-        let (wu, hu) = (w as usize, h as usize);
-        if !buf_ptr.is_null() && wu > 0 && hu > 0 {
-            let abs_p = pitch.unsigned_abs() as usize;
-            for r in 0..hu {
-                let src_row = if pitch >= 0 {
-                    unsafe { buf_ptr.add(r * abs_p) }
-                } else {
-                    unsafe { buf_ptr.add((hu - 1 - r) * abs_p) }
-                };
-                self.alpha_arena
-                    .extend_from_slice(unsafe { std::slice::from_raw_parts(src_row, wu) });
+
+        unsafe {
+            FT_Request_Size(self.face, &mut req);
+            FT_Set_Transform(self.face, ptr::null_mut(), &mut delta);
+            if FT_Load_Glyph(self.face, gid, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT) == 0 {
+                let slot = &*(*self.face).glyph;
+                adv = slot.linearHoriAdvance as f32 / 65536.0;
+                xmin = slot.bitmap_left;
+                ymin = -slot.bitmap_top;
+                let bmp = &slot.bitmap;
+                if bmp.width > 0
+                    && bmp.rows > 0
+                    && !bmp.buffer.is_null()
+                    && bmp.pixel_mode as u32 == FT_PIXEL_MODE_GRAY
+                {
+                    let (wu, hu) = (bmp.width as usize, bmp.rows as usize);
+                    let abs_p = bmp.pitch.unsigned_abs() as usize;
+                    for r in 0..hu {
+                        let row_ptr = if bmp.pitch >= 0 {
+                            bmp.buffer.add(r * abs_p)
+                        } else {
+                            bmp.buffer.add((hu - 1 - r) * abs_p)
+                        };
+                        self.alpha_arena.extend_from_slice(std::slice::from_raw_parts(row_ptr, wu));
+                    }
+                    w = wu as u16;
+                    h = hu as u16;
+                }
             }
-        } else {
-            w = 0;
-            h = 0;
         }
 
-        let sl = GlyphSlot {
-            key,
-            adv,
-            xmin,
-            ymin,
-            w: w as u16,
-            h: h as u16,
-            alpha_off,
-        };
+        let sl = GlyphSlot { key, adv, xmin, ymin, w, h, alpha_off };
         self.slots[idx] = sl;
         let len = sl.w as usize * sl.h as usize;
         (sl, &self.alpha_arena[sl.alpha_off as usize..sl.alpha_off as usize + len])
@@ -196,6 +202,13 @@ impl FontStack {
 
 impl Drop for FontStack {
     fn drop(&mut self) {
-        unsafe { br_ft_close_face(self.ft) };
+        unsafe {
+            if !self.face.is_null() {
+                FT_Done_Face(self.face);
+            }
+            if !self.lib.is_null() {
+                FT_Done_FreeType(self.lib);
+            }
+        }
     }
 }

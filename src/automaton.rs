@@ -80,10 +80,10 @@ pub struct RollingMatcher {
 
 impl RollingMatcher {
     pub fn compile_catalog(cat: &Catalog) -> Self {
-        let mut pairs = Vec::with_capacity(cat.trigs.len());
+        let mut pairs = Vec::new();
         for (idx, e) in cat.entries.iter().enumerate() {
-            for &sp in cat.entry_trigs(e) {
-                pairs.push((cat.str(sp), idx));
+            for t in &e.triggers {
+                pairs.push((t.as_str(), idx));
             }
         }
         Self::compile_slice(&pairs)
@@ -247,6 +247,7 @@ impl RollingMatcher {
         if self.had_shadow {
             let floor = n.saturating_sub(self.max_len + 1).max(1);
             let mut keep_shadow = best.is_some();
+            // Do not break early on an inner still-shadowed suffix: an outer earlier trigger may now be unshadowed.
             for end_pos in (floor..n).rev() {
                 if let Some((cst, cidx)) = self.best_match_at(end_pos) {
                     let shadowed_all = (end_pos..n)
@@ -259,7 +260,6 @@ impl RollingMatcher {
                         }
                         keep_shadow = true;
                     }
-                    break;
                 }
             }
             self.had_shadow = keep_shadow || min_ext.is_some();
@@ -295,10 +295,9 @@ impl RollingMatcher {
             return None;
         }
 
+        // Any kernel key-repeat (`val == 2`) alters the client buffer out-of-band; reset cleanly to prevent desync.
         if val == 2 {
-            if matches!(self.phase, StreamPhase::Staged(_)) || kp_opt.is_some_and(|kp| kp.sym == XKB_KEY_BACKSPACE) {
-                self.reset();
-            }
+            self.reset();
             return None;
         }
 
@@ -401,7 +400,7 @@ impl RollingMatcher {
     }
 }
 
-// --- 64-Bit Character/Bigram Pre-Filter + Full-Length Zero-Truncation Slice Ranker (`0` Heap Allocations) ---
+// --- Direct Full-Length Zero-Truncation Catalog Ranker ---
 
 #[derive(Clone, Copy, Debug)]
 pub struct RankedHit {
@@ -412,271 +411,178 @@ pub struct RankedHit {
 }
 
 #[inline]
-fn char_bit(b: u8) -> u64 {
-    let lc = b.to_ascii_lowercase();
-    match lc {
-        b'a'..=b'z' => 1u64 << (lc - b'a'),
-        b'0'..=b'9' => 1u64 << (26 + (lc - b'0')),
-        b':' | b';' | b'/' | b'-' | b'_' => 1u64 << 36,
-        _ => 1u64 << 37,
-    }
-}
-
-#[inline]
-fn bigram_bit(a: u8, b: u8) -> u64 {
-    let h = ((a.to_ascii_lowercase() as u32).wrapping_mul(31) ^ (b.to_ascii_lowercase() as u32)) % 26;
-    1u64 << (38 + h)
-}
-
-#[inline]
-fn char_only_mask(sig: u64) -> u64 {
-    sig & ((1u64 << 38) - 1)
-}
-
-pub fn signature_u64(parts: &[&str]) -> u64 {
-    let mut m = 0u64;
-    for s in parts {
-        let mut prev: Option<u8> = None;
-        for &b in s.as_bytes() {
-            if b.is_ascii_whitespace() {
-                prev = None;
-                continue;
-            }
-            m |= char_bit(b);
-            if let Some(p) = prev {
-                m |= bigram_bit(p, b);
-            }
-            prev = Some(b);
-        }
-    }
-    m
+fn is_sep(c: char) -> bool {
+    matches!(c, ' ' | '_' | '-' | ':' | ';' | '/' | '.' | ',')
 }
 
 pub fn substring_full(hay: &str, needle_lc: &[char]) -> Option<(i32, u64)> {
-    let nl = needle_lc.len();
-    if nl == 0 {
-        return None;
+    let nlen = needle_lc.len();
+    if nlen == 0 {
+        return Some((0, 0));
     }
-    let mut best: Option<(usize, bool)> = None;
-    let mut prev_alnum = false;
-    let mut ci = 0usize;
-    let mut it = hay.chars();
-
-    while let Some(ch) = it.next() {
-        let is_wb = ci == 0 || !prev_alnum;
-        prev_alnum = ch.is_alphanumeric();
+    let mut prev_sep = true;
+    for (ci, (bi, ch)) in hay.char_indices().enumerate() {
         if fold_key_char(ch) == needle_lc[0] {
-            let mut look = it.clone();
+            let mut look = hay[bi + ch.len_utf8()..].chars();
             if needle_lc[1..].iter().all(|&nc| look.next().is_some_and(|hc| fold_key_char(hc) == nc)) {
+                let mut mask = 0u64;
+                for k in ci..(ci + nlen).min(64) {
+                    mask |= 1u64 << k;
+                }
+                let mut sc = 120 - (ci.min(80) as i32);
                 if ci == 0 {
-                    best = Some((0, true));
-                    break;
+                    sc += 45;
+                } else if prev_sep {
+                    sc += 25;
                 }
-                if best.is_none_or(|(_, wb)| is_wb && !wb) {
-                    best = Some((ci, is_wb));
-                    if is_wb {
-                        break;
-                    }
+                if hay[bi + ch.len_utf8()..].chars().count() + 1 == nlen && ci == 0 {
+                    sc += 80;
                 }
+                return Some((sc, mask));
             }
         }
-        ci += 1;
-    }
-
-    let (start, is_wb) = best?;
-    let bonus = if start == 0 { 400 } else if is_wb { 260 } else { 140 };
-    let mut hi = 0u64;
-    for pos in start..(start + nl).min(64) {
-        hi |= 1u64 << pos;
-    }
-    Some((bonus - (start.min(80) as i32), hi))
-}
-
-pub fn subseq_full(hay: &str, needle_lc: &[char]) -> Option<(i32, u64)> {
-    if needle_lc.is_empty() {
-        return None;
-    }
-    let mut ni = 0usize;
-    let mut hi = 0u64;
-    let mut score = 80i32;
-    let mut prev_match: Option<usize> = None;
-    let mut prev_alnum = false;
-
-    for (ci, ch) in hay.chars().enumerate() {
-        let is_wb = ci == 0 || !prev_alnum;
-        prev_alnum = ch.is_alphanumeric();
-        if ni < needle_lc.len() && fold_key_char(ch) == needle_lc[ni] {
-            if !is_wb {
-                let mut alt_prev = prev_alnum;
-                let mut defer = false;
-                for (off, lch) in hay.chars().skip(ci + 1).take(14).enumerate() {
-                    let l_wb = !alt_prev;
-                    alt_prev = lch.is_alphanumeric();
-                    if l_wb && fold_key_char(lch) == needle_lc[ni] {
-                        if hay.chars().skip(ci + 2 + off).count() + 1 >= needle_lc.len() - ni {
-                            defer = true;
-                        }
-                        break;
-                    }
-                }
-                if defer {
-                    continue;
-                }
-            }
-            if ci < 64 {
-                hi |= 1u64 << ci;
-            }
-            if is_wb {
-                score += 35;
-            }
-            if let Some(pm) = prev_match {
-                score += if ci == pm + 1 { 25 } else { -(((ci - pm - 1) as i32).min(24) * 3) };
-            } else {
-                score -= (ci as i32).min(20);
-            }
-            prev_match = Some(ci);
-            ni += 1;
-            if ni == needle_lc.len() {
-                return Some((score, hi));
-            }
-        }
+        prev_sep = is_sep(ch);
     }
     None
 }
 
-#[inline]
-fn contains_ascii_ci(hay: &[u8], needle_lc: &[u8]) -> bool {
-    if needle_lc.is_empty() || needle_lc.len() > hay.len() {
-        return false;
+pub fn subseq_full(hay: &str, needle_lc: &[char]) -> Option<(i32, u64)> {
+    if needle_lc.is_empty() {
+        return Some((0, 0));
     }
-    let (n0, nl) = (needle_lc[0], needle_lc.len());
-    (0..=(hay.len() - nl)).any(|i| hay[i].to_ascii_lowercase() == n0 && hay[i..i + nl].eq_ignore_ascii_case(needle_lc))
+    let mut ni = 0usize;
+    let mut score = 0i32;
+    let mut prev_m: Option<usize> = None;
+    let mut prev_sep = true;
+    let mut mask = 0u64;
+
+    for (ci, (bi, ch)) in hay.char_indices().enumerate() {
+        if ni < needle_lc.len() && fold_key_char(ch) == needle_lc[ni] {
+            let mut chosen_ci = ci;
+            if !prev_sep && prev_m.is_none_or(|p| ci > p + 1) {
+                let mut l_sep = is_sep(ch);
+                for (off, lch) in hay[bi + ch.len_utf8()..].chars().enumerate() {
+                    if l_sep && fold_key_char(lch) == needle_lc[ni] {
+                        chosen_ci = ci + 1 + off;
+                        break;
+                    }
+                    l_sep = is_sep(lch);
+                }
+            }
+            if chosen_ci == ci {
+                let mut pt = 10i32;
+                if ci == 0 {
+                    pt += 24;
+                } else if prev_sep {
+                    pt += 18;
+                }
+                if prev_m.is_some_and(|p| p + 1 == ci) {
+                    pt += 16;
+                } else if let Some(p) = prev_m {
+                    pt -= ((ci - p - 1).min(8)) as i32;
+                }
+                score += pt;
+                if ci < 64 {
+                    mask |= 1u64 << ci;
+                }
+                prev_m = Some(ci);
+                ni += 1;
+                if ni == needle_lc.len() {
+                    return Some((score, mask));
+                }
+            }
+        }
+        prev_sep = is_sep(ch);
+    }
+    None
 }
 
 pub fn rank_entries(cat: &Catalog, query: &str, out: &mut Vec<RankedHit>) {
     out.clear();
-
-    #[derive(Clone, Copy)]
-    struct Tok {
-        lc_bytes: [u8; 48],
-        blen: usize,
-        cps: [char; 48],
-        clen: usize,
-        full_sig: u64,
-        is_tag: bool,
-    }
-    let mut toks = [Tok { lc_bytes: [0; 48], blen: 0, cps: ['\0'; 48], clen: 0, full_sig: 0, is_tag: false }; 8];
-    let mut n_toks = 0usize;
-    let mut req_char_mask = 0u64;
-
-    for raw_t in query.split_whitespace().take(8) {
-        let (is_tag, t) = if let Some(rest) = raw_t.strip_prefix('#') {
-            (true, rest)
-        } else {
-            (false, raw_t)
-        };
-        let full = if t.is_empty() { 0 } else { signature_u64(&[t]) };
-        req_char_mask |= char_only_mask(full);
-        let mut lcb = [0u8; 48];
-        let blen = t.len().min(48);
-        for (i, &b) in t.as_bytes()[..blen].iter().enumerate() {
-            lcb[i] = b.to_ascii_lowercase();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        for idx in 0..cat.entries.len() {
+            out.push(RankedHit { idx, score: 0, trig_hi: 0, sum_hi: 0 });
         }
-        let mut cps = ['\0'; 48];
-        let mut clen = 0usize;
-        for ch in t.chars().take(48) {
-            cps[clen] = fold_key_char(ch);
-            clen += 1;
-        }
-        toks[n_toks] = Tok { lc_bytes: lcb, blen, cps, clen, full_sig: full, is_tag };
-        n_toks += 1;
-    }
-
-    if n_toks == 0 {
-        out.extend((0..cat.entries.len()).map(|idx| RankedHit { idx, score: 0, trig_hi: 0, sum_hi: 0 }));
         return;
     }
 
-    'entry: for (idx, e) in cat.entries.iter().enumerate() {
-        if (e.sig & req_char_mask) != req_char_mask {
-            continue;
+    let mut toks: Vec<(bool, Vec<char>)> = Vec::new();
+    for raw in trimmed.split_whitespace() {
+        let (is_tag, word) = match raw.strip_prefix('#') {
+            Some(rest) if !rest.is_empty() => (true, rest),
+            Some(_) => continue,
+            None => (false, raw),
+        };
+        let lc: Vec<char> = word.chars().map(fold_key_char).collect();
+        if !lc.is_empty() {
+            toks.push((is_tag, lc));
         }
-        let (mut total_score, mut trig_hi, mut sum_hi) = (0i32, 0u64, 0u64);
-        let (disp_trig, summary) = (cat.str(e.disp_trig), cat.str(e.summary));
-
-        for tok in &toks[..n_toks] {
-            let (nbytes, ncps) = (&tok.lc_bytes[..tok.blen], &tok.cps[..tok.clen]);
-            if tok.is_tag {
-                if e.tag_count == 0 {
-                    continue 'entry;
-                }
-                if tok.clen == 0 {
-                    total_score += 50;
-                    continue;
-                }
-                let best_tag = cat.entry_tags(e).iter().filter_map(|&sp| {
-                    let tag = cat.str(sp);
-                    if tag.len() == tok.blen && tag.as_bytes().eq_ignore_ascii_case(nbytes) {
-                        Some(500)
-                    } else if let Some((sc, _)) = substring_full(tag, ncps) {
-                        Some(sc + 150)
-                    } else {
-                        None
-                    }
-                }).max();
-                if let Some(sc) = best_tag {
-                    total_score += sc;
-                    continue;
-                }
-                continue 'entry;
-            }
-            if let Some((sc, m)) = substring_full(disp_trig, ncps) {
-                total_score += sc + 600;
-                trig_hi |= m;
-                continue;
-            }
-            if e.trig_count > 1
-                && let Some(sc) = cat.entry_trigs(e).iter().filter_map(|&sp| substring_full(cat.str(sp), ncps).map(|(s, _)| s)).max()
-            {
-                total_score += sc + 560;
-                continue;
-            }
-            if e.tag_count > 0
-                && let Some(sc) = cat.entry_tags(e).iter().filter_map(|&sp| substring_full(cat.str(sp), ncps).map(|(s, _)| s)).max()
-            {
-                total_score += sc + 260;
-                continue;
-            }
-            if (e.sig & tok.full_sig) == tok.full_sig {
-                if let Some((sc, m)) = substring_full(summary, ncps) {
-                    total_score += sc + 200;
-                    sum_hi |= m;
-                    continue;
-                }
-                if !e.is_secret() && contains_ascii_ci(cat.bytes(e.body), nbytes) {
-                    total_score += 120;
-                    continue;
-                }
-            }
-            if tok.clen >= 2 {
-                if let Some((sc, m)) = subseq_full(disp_trig, ncps)
-                    && sc >= 40
-                {
-                    total_score += sc + 150;
-                    trig_hi |= m;
-                    continue;
-                }
-                if let Some((sc, m)) = subseq_full(summary, ncps)
-                    && sc >= 50
-                {
-                    total_score += sc;
-                    sum_hi |= m;
-                    continue;
-                }
-            }
-            continue 'entry;
-        }
-        out.push(RankedHit { idx, score: total_score, trig_hi, sum_hi });
     }
-    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.idx.cmp(&b.idx)));
+    if toks.is_empty() {
+        for idx in 0..cat.entries.len() {
+            out.push(RankedHit { idx, score: 0, trig_hi: 0, sum_hi: 0 });
+        }
+        return;
+    }
+
+    'entries: for (idx, ent) in cat.entries.iter().enumerate() {
+        let mut total = 0i32;
+        let (mut trig_hi, mut sum_hi) = (0u64, 0u64);
+
+        for (is_tag, lc) in &toks {
+            if *is_tag {
+                let mut best_tag = None;
+                for t in &ent.tags {
+                    if let Some((sc, _)) = substring_full(t, lc) {
+                        best_tag = Some(best_tag.map_or(sc, |b: i32| b.max(sc)));
+                    }
+                }
+                let Some(sc) = best_tag else { continue 'entries };
+                total += sc * 3 + 120;
+                continue;
+            }
+
+            let mut best = None::<(i32, u64, u64)>;
+            if let Some((sc, m)) = substring_full(&ent.disp_trig, lc) {
+                best = Some((sc * 4 + 220, m, 0));
+            } else if let Some((sc, m)) = subseq_full(&ent.disp_trig, lc) {
+                best = Some((sc * 3 + 60, m, 0));
+            }
+            for t in &ent.tags {
+                if let Some((sc, _)) = substring_full(t, lc) {
+                    let v = sc * 3 + 140;
+                    if best.is_none_or(|b| v > b.0) {
+                        best = Some((v, 0, 0));
+                    }
+                }
+            }
+            if let Some((sc, m)) = substring_full(&ent.summary, lc) {
+                let v = sc * 2 + 80;
+                if best.is_none_or(|b| v > b.0) {
+                    best = Some((v, 0, m));
+                }
+            } else if let Some((sc, m)) = subseq_full(&ent.summary, lc) {
+                let v = sc + 20;
+                if best.is_none_or(|b| v > b.0) {
+                    best = Some((v, 0, m));
+                }
+            }
+            if !ent.body.is_empty()
+                && let Some((sc, _)) = substring_full(&ent.body, lc)
+            {
+                let v = sc + 40;
+                if best.is_none_or(|b| v > b.0) {
+                    best = Some((v, 0, 0));
+                }
+            }
+            let Some((sc, th, sh)) = best else { continue 'entries };
+            total += sc;
+            trig_hi |= th;
+            sum_hi |= sh;
+        }
+        out.push(RankedHit { idx, score: total, trig_hi, sum_hi });
+    }
+
+    out.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.idx.cmp(&b.idx)));
 }
